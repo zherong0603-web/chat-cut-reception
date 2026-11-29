@@ -36,6 +36,10 @@ test('fresh observed native GET confirms text and card through one shared read',
   assert.equal(text.serverStatus,'confirmed');assert.equal(cardReceipt.serverStatus,'confirmed');assert.equal(f.requests.length,1);
   assert.equal(text.nativeHistorySource,'active_history_get');
   assert.equal(cardReceipt.nativeHistorySource,'active_history_get');
+  const coverage={queryShape:'customer_and_limit',returnedRows:2,newestScopedOutboundAtMs:base-20};
+  assert.deepEqual(text.nativeHistoryCoverage,coverage);
+  assert.deepEqual(cardReceipt.nativeHistoryCoverage,coverage);
+  assert.deepEqual(cardReceipt.historyDiagnostics.attempts[0].coverage,coverage);
   assert.equal(cardReceipt.cardTitle,card.title);assert.ok(cardReceipt.observedAtMs>=f.requests[0].startedAtMs);
   assert.deepEqual(Object.keys(f.requests[0].options.headers),['accept']);assert.equal(f.requests[0].options.maxRedirects,0);assert.equal(f.requests[0].options.failOnStatusCode,false);assert.ok(f.requests[0].options.timeout<=50);
  }
@@ -61,6 +65,9 @@ test('strict cached duplicates retain the real first observation and need no GET
   assert.equal(receipt.serverStatus,'confirmed');
   assert.equal(cached.nativeHistorySource,'page_history_response');
   assert.equal(receipt.nativeHistorySource,'page_history_response');
+  assert.deepEqual(receipt.nativeHistoryCoverage,{
+    queryShape:'customer_and_limit',returnedRows:1,newestScopedOutboundAtMs:base-50,
+  });
   assert.equal(receipt.observedAtMs,base-20);
   assert.equal(f.requests.length,0);
  }
@@ -198,6 +205,7 @@ test('receipt diagnostics preserve failed headers and distinguish a completed GE
   let clock = 100_000;
   let headers = 0;
   const template = observedRecord([], clock - 1000);
+  template.request.url = () => historyUrl + '&opaque_cursor=private-marker';
   template.request.allHeaders = async () => {
     if (++headers === 1) throw new Error('private diagnostic must not be persisted');
     return {};
@@ -205,7 +213,14 @@ test('receipt diagnostics preserve failed headers and distinguish a completed GE
   const reader = createNativeReceiptReader({
     accountId, card, nativeRecords: [template], now: () => clock,
     sleep: async (ms) => { clock += ms; },
-    request: { get: async () => ({ status: () => 200, json: async () => envelope([]) }) },
+    request: { get: async () => ({
+      status: () => 200,
+      json: async () => envelope([
+        nativeRow('text', 99_920),
+        nativeRow('text', clock + 20, 'future'),
+        { sixin_message: { sender_id: uid, receiver_id: accountId, created_at: 99_990 } },
+      ]),
+    }) },
   });
   const receipt = await reader.waitForReceipt(intent('card'), { startedAtMs: 99_950 });
   assert.equal(receipt.serverStatus, 'pending');
@@ -213,6 +228,30 @@ test('receipt diagnostics preserve failed headers and distinguish a completed GE
     ['headers_failed', false], ['read', true],
   ]);
   assert.equal(receipt.historyDiagnostics.match, 'not_observed');
+  assert.equal(receipt.historyDiagnostics.attempts[0].coverage, null);
+  assert.deepEqual(receipt.historyDiagnostics.attempts[1].coverage, {
+    queryShape: 'other', returnedRows: 3, newestScopedOutboundAtMs: 99_920,
+  });
+  assert.doesNotMatch(JSON.stringify(receipt), /opaque_cursor|private-marker/);
   assert.doesNotMatch(JSON.stringify(receipt), /private diagnostic|https:/);
   assert.ok(!JSON.stringify(receipt.historyDiagnostics).includes(uid));
+});
+
+test('malformed scalar fields do not interrupt coverage collection for a native history read', async () => {
+  const base = Date.now();
+  const malformedScalar = { valueOf: null, toString: null };
+  const badTime = nativeRow('text', malformedScalar, 'bad-time');
+  const badId = nativeRow('text', base - 5, 'bad-id');
+  badId.sixin_message.id = malformedScalar;
+  const good = nativeRow('card', base - 10);
+  const f = await fixture(async () => ({ status: () => 200, json: async () => envelope([badTime, badId, good]) }));
+  f.addTemplate();
+  try {
+    const read = await f.browser.readNativeHistory(intent('card'), { startedAtMs: base - 100, timeoutMs: 200 });
+    assert.equal(read.status, 'read');
+    const record = f.browser.nativeRecords.find(row => row.source === 'native_history_get');
+    assert.equal(record?.historyCoverage?.newestScopedOutboundAtMs, base - 10);
+  } finally {
+    await f.close();
+  }
 });

@@ -22,6 +22,27 @@ export function nativeMessageBelongsToIntent(id, intent) {
   return prefixes.some(prefix => value.startsWith(prefix) && value.length > prefix.length);
 }
 
+function summarizeNativeHistory(messages, scope, url, receivedAtMs) {
+  const keys = [...new URL(url).searchParams.keys()];
+  const queryShape = keys.length === 2 && keys.includes('customer_user_id') && keys.includes('limit')
+    ? 'customer_and_limit' : 'other';
+  let newestScopedOutboundAtMs = null;
+  for (const row of messages) {
+    const message = row?.sixin_message;
+    if (message?.sender_id !== scope.accountId || message.receiver_id !== scope.conversationId ||
+        row.message_extension?.customer_user_id !== scope.conversationId ||
+        typeof message.id !== 'string' || !nativeMessageBelongsToIntent(message.id, scope)) continue;
+    const rawTime = message.created_at;
+    if (typeof rawTime !== 'number' && typeof rawTime !== 'string') continue;
+    const at = Number(rawTime);
+    if (Number.isFinite(at) && at > 0 && at <= receivedAtMs &&
+        (newestScopedOutboundAtMs === null || at > newestScopedOutboundAtMs)) {
+      newestScopedOutboundAtMs = at;
+    }
+  }
+  return { queryShape, returnedRows: messages.length, newestScopedOutboundAtMs };
+}
+
 export function nativeMessageMatchesOutboundIntent(row, intent, startedAtMs, card = DEFAULT_CARD) {
   const message = row?.sixin_message;
   if (!message || !nativeMessageBelongsToIntent(message.id, intent)) return false;
@@ -126,7 +147,8 @@ export function createNativeReceiptReader({accountId,card=DEFAULT_CARD,nativeRec
       if(record.status!==200||record.responseOk!==true||!validEnvelope(record.body)||record.queryUserIds?.length!==1||record.queryUserIds[0]!==intent.conversationId||
           !Number.isFinite(record.requestStartedAtMs)||record.requestStartedAtMs<startedAtMs||!Number.isFinite(record.receivedAtMs)||record.receivedAtMs<record.requestStartedAtMs||record.receivedAtMs>now())continue;
       const isActiveHistoryRead=record.source==='native_history_get';
-      if(!isActiveHistoryRead&&!nativeHistoryRequestScope(record.request,intent.conversationId))continue;
+      const pageScope=isActiveHistoryRead?null:nativeHistoryRequestScope(record.request,intent.conversationId);
+      if(!isActiveHistoryRead&&!pageScope)continue;
       const nativeHistorySource=isActiveHistoryRead?'active_history_get':'page_history_response';
       for(const row of record.body.data.messages){
         if(!row||typeof row!=='object'||!row.sixin_message||typeof row.sixin_message!=='object')continue;
@@ -139,16 +161,19 @@ export function createNativeReceiptReader({accountId,card=DEFAULT_CARD,nativeRec
         if(signatures.has(nativeId)&&signatures.get(nativeId)!==signature)conflicting.add(nativeId);else signatures.set(nativeId,signature);
         if(!nativeMessageMatchesOutboundIntent(row,intent,startedAtMs,card)||platformTimeMs>record.receivedAtMs+1000)continue;
         const previous=matches.get(nativeId);
-        if(!previous||record.receivedAtMs<previous.observedAtMs)matches.set(nativeId,{observedAtMs:record.receivedAtMs,message,nativeHistorySource});
+        if(!previous||record.receivedAtMs<previous.observedAtMs)matches.set(nativeId,{observedAtMs:record.receivedAtMs,message,nativeHistorySource,record,pageScope});
       }
     }
     const hasConflict=Array.from(matches.keys()).some(id=>conflicting.has(id));
     if(matches.size!==1||hasConflict)return pending(matches.size>1||hasConflict?'native_receipt_ambiguous':undefined);
     const [nativeId,match]=matches.entries().next().value,message=match.message;
+    const nativeHistoryCoverage=match.pageScope
+      ? summarizeNativeHistory(match.record.body.data.messages,intent,match.pageScope.url,match.observedAtMs)
+      : match.record.historyCoverage??null;
     return {serverStatus:'confirmed',accountId:intent.accountId,conversationId:intent.conversationId,
       ...(intent.kind==='card'?{type:'CARD',cardTitle:card.title}:{type:'TEXT',content:intent.content}),
       platformTimeMs:Number(message.created_at),observedAtMs:match.observedAtMs,visibleAtMs:null,
-      nativeHistorySource:match.nativeHistorySource,
+      nativeHistorySource:match.nativeHistorySource,nativeHistoryCoverage,
       senderId:String(message.sender_id),receiverId:String(message.receiver_id),direction:'OUTBOUND',nativeId};
   }
 
@@ -221,7 +246,9 @@ export function createNativeReceiptReader({accountId,card=DEFAULT_CARD,nativeRec
         const body=await withinBudget(response.json(),deadlineMs),observedAtMs=now();
         if(!isActive())return finish('transport_closed',{status:'pending',reason:'native_transport_closed'});
         const responseOk=validEnvelope(body);
-        nativeRecords.push({status:httpStatus,body,queryUserIds:[uid],responseOk,requestStartedAtMs:flight.requestStartedAtMs,receivedAtMs:observedAtMs,source:'native_history_get'});
+        flight.coverage=responseOk?summarizeNativeHistory(body.data.messages,intent,template.url,observedAtMs):null;
+        nativeRecords.push({status:httpStatus,body,queryUserIds:[uid],responseOk,requestStartedAtMs:flight.requestStartedAtMs,
+          receivedAtMs:observedAtMs,source:'native_history_get',historyCoverage:flight.coverage});
         if(nativeRecords.length>100)nativeRecords.splice(0,nativeRecords.length-100);
         return finish(responseOk?'read':'invalid_envelope',{status:responseOk?'read':'pending',...(responseOk?{}:{reason:'native_history_envelope_invalid'}),requestStartedAtMs:flight.requestStartedAtMs,observedAtMs,httpStatus});
       }catch{
@@ -245,6 +272,7 @@ export function createNativeReceiptReader({accountId,card=DEFAULT_CARD,nativeRec
       const attempts=Array.from(group?.requests.values()??[],flight=>({
         reservedAtMs:flight.reservedAtMs,requestStartedAtMs:flight.requestStartedAtMs,
         finishedAtMs:flight.finishedAtMs,httpStatus:flight.httpStatus,result:flight.result??'in_flight',
+        coverage:flight.coverage??null,
       }));
       if (receipt.serverStatus === 'confirmed') match='strict_match';
       return {...receipt,historyDiagnostics:{attempts,match}};
