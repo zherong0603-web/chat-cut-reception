@@ -255,3 +255,43 @@ test('malformed scalar fields do not interrupt coverage collection for a native 
     await f.close();
   }
 });
+
+test('strict history reads prefer the newest observed customer-and-limit request over a narrower variant', async () => {
+  const base = Date.now();
+  const preferredUrl = historyUrl.replace('limit=20', 'limit=30');
+  const f = await fixture(async url => ({
+    status: () => 200,
+    json: async () => envelope(url === preferredUrl ? [nativeRow('text', base - 30)] : []),
+  }));
+  f.addTemplate();
+  f.addTemplate({ url: preferredUrl, headers: { accept: 'application/json', 'x-test-template': 'preferred' } });
+  f.addTemplate({ url: historyUrl + '&opaque_cursor=test-only' });
+  f.addTemplate({ url: historyUrl.replace('limit=20', 'limit=0') });
+  f.addTemplate({ url: historyUrl.replace(uid, 'cccccccccccccccccccccccc') });
+  try {
+    const receipt = await f.browser.waitForReceipt(intent('text'), { startedAtMs: base - 100, timeoutMs: 250 });
+    assert.equal(f.requests[0]?.url, preferredUrl);
+    assert.equal(f.requests[0]?.options.headers['x-test-template'], 'preferred');
+    assert.equal(f.requests.length, 1);
+    assert.equal(receipt.serverStatus, 'confirmed');
+    assert.equal(receipt.historyDiagnostics.attempts[0].coverage?.queryShape, 'customer_and_limit');
+  } finally {
+    await f.close();
+  }
+});
+
+test('a native variant remains the fallback when no preferred request was observed for the customer', async () => {
+  const base = Date.now();
+  const variant = historyUrl + '&opaque_cursor=test-only';
+  const f = await fixture(async () => ({ status: () => 200, json: async () => envelope([nativeRow('text', base - 30)]) }));
+  f.addTemplate({ url: historyUrl.replace(uid, 'cccccccccccccccccccccccc') });
+  f.addTemplate({ url: variant });
+  try {
+    const receipt = await f.browser.waitForReceipt(intent('text'), { startedAtMs: base - 100, timeoutMs: 250 });
+    assert.equal(f.requests[0]?.url, variant);
+    assert.equal(f.requests.length, 1);
+    assert.equal(receipt.serverStatus, 'confirmed');
+  } finally {
+    await f.close();
+  }
+});

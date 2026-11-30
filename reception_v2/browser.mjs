@@ -177,12 +177,20 @@ export function createNativeReceiptReader({accountId,card=DEFAULT_CARD,nativeRec
       senderId:String(message.sender_id),receiverId:String(message.receiver_id),direction:'OUTBOUND',nativeId};
   }
 
-  function observedTemplate(uid){
-    for(let i=nativeRecords.length-1;i>=0;i--){
-      const record=nativeRecords[i];if(record.status!==200||record.responseOk!==true||!validEnvelope(record.body)||record.queryUserIds?.length!==1||record.queryUserIds[0]!==uid||!record.request)continue;
-      const scope=nativeHistoryRequestScope(record.request,uid);if(scope)return {url:scope.url,request:record.request};
+  function observedTemplate(uid) {
+    let fallback = null;
+    for (let i = nativeRecords.length - 1; i >= 0; i--) {
+      const record = nativeRecords[i];
+      if (record.status !== 200 || record.responseOk !== true || !validEnvelope(record.body) ||
+          record.queryUserIds?.length !== 1 || record.queryUserIds[0] !== uid || !record.request) continue;
+      const scope = nativeHistoryRequestScope(record.request, uid);
+      if (!scope) continue;
+      const template = { url: scope.url, request: record.request };
+      const params = new URL(scope.url).searchParams;
+      if (params.size === 2 && /^[1-9][0-9]*$/.test(params.get('limit') ?? '')) return template;
+      fallback ??= template;
     }
-    return null;
+    return fallback;
   }
 
   function groupKey(intent, startedAtMs, receiptGroupId) {
