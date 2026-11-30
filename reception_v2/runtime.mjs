@@ -122,9 +122,9 @@ export function createRuntime({runtimeDir,accountId,armed=false,pilotOne=false,d
     try{
       browser=await deps.launchBrowser();if(!armed){try{const sidebar=await deps.readSidebar();writeHealth({successfulRead:true,candidates:sidebar.rows?.length??0,sendState:'read_only'});}catch(error){lastError=error.message;writeHealth({error:error.message,sendState:'read_only'});}}else if(deps.orchestrator){lastSweep=await deps.orchestrator.sweepVisibleOverdue(pilotOne?{maxRows:1,contactScan:false,processToday:true}:{processToday:true});writeHealth({successfulRead:lastSweep?.successfulRead===true,candidates:lastSweep?.processed??0,activeUid:lastSweep?.results?.[0]?.uid||null,sendState:lastSweep?.reply_window?.allowed===false?'outside_hours':'armed',error:lastSweep?.failed?.[0]?.error||null,replyWindow:lastSweep?.reply_window||null});if(pilotOne){await stop();return status();}}
       timer=setInterval(()=>{void tick().catch(()=>{});},POLL_INTERVAL_MS);timer.unref?.();return status();
-    }catch(error){lastError=error.message;await deps.closeBrowser?.();release?.();release=null;writeHealth({error:error.message});throw error;}
+    }catch(error){lastError=error.message;await deps.orchestrator?.drainReceipts?.();await deps.closeBrowser?.();release?.();release=null;writeHealth({error:error.message});throw error;}
   }
-  async function stop(){if(timer){clearInterval(timer);timer=null;}if(currentTick){try{await currentTick;}catch{}}try{await deps.closeBrowser?.();}finally{release?.();release=null;writeHealth({sendState:'stopped'});}}
+  async function stop(){if(timer){clearInterval(timer);timer=null;}if(currentTick){try{await currentTick;}catch{}}try{await deps.orchestrator?.drainReceipts?.();await deps.closeBrowser?.();}finally{release?.();release=null;writeHealth({sendState:'stopped'});}}
   function status(){return{...readHealth(runtimeDir),accountId,armed,pilotOne,running:Boolean(release),last_error:lastError,last_sweep:lastSweep};}
   return{start,tick,stop,status};
 }

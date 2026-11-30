@@ -112,6 +112,29 @@ export function createSender({ store, browser, card = DEFAULT_CARD, now = Date.n
     return items;
   }
 
+  async function settleWithoutNavigation(intentId, scope, sourceTime, startedAtMs, groupId, deadline) {
+    const intent = store.getIntent(intentId);
+    try {
+      const receipt = await browser.waitForReceipt(intent,
+        { startedAtMs, receiptGroupId: groupId, receiptBudgetDeadlineMs: deadline });
+      if (!verifyNativeHistory(intent, receipt, sourceTime, startedAtMs, card) && typeof browser.peekReceipt === 'function') {
+        // Late native responses may arrive while a different turn owns the page.
+        // Reading the receipt cache does not select or reload any conversation.
+        const stopAt = performance.now() + 2000;
+        do {
+          const cached = await browser.peekReceipt(intent, { startedAtMs });
+          if (verifyNativeHistory(intent, cached, sourceTime, startedAtMs, card)) {
+            return await finalize(intentId, scope, sourceTime, { ...cached, initialHistoryDiagnostics: receipt?.historyDiagnostics }, startedAtMs);
+          }
+          await new Promise(resolve => setTimeout(resolve, 100));
+        } while (performance.now() < stopAt);
+      }
+      return await finalize(intentId, scope, sourceTime, receipt, startedAtMs);
+    } catch {
+      return { state: 'uncertain', intent: store.markUncertain(intentId, { error: 'receipt_read_failed' }) };
+    }
+  }
+
   async function assertSafeMode(scope) {
     const mode = await browser.mode(scope);
     if (mode.pageVisible === false) throw new Error('page_not_visible');
@@ -121,7 +144,7 @@ export function createSender({ store, browser, card = DEFAULT_CARD, now = Date.n
     return mode;
   }
 
-  async function sendText(intentId, scope, sourcePlatformTimeMs) {
+  async function sendText(intentId, scope, sourcePlatformTimeMs, { deferReceipt = false } = {}) {
     const intent = store.getIntent(intentId);
     if (!['text', 'contact_fallback'].includes(intent.kind) || intent.state !== OutboxState.PREPARED) throw new Error('intent_not_prepared');
     try{assertReplyWindow(sourcePlatformTimeMs);}catch(error){if(isOutsideReplyWindow(error))return {state:'outside_reply_hours',intent:store.markFailed(intentId,outsideFailureReason(error))};throw error;}
@@ -146,6 +169,8 @@ export function createSender({ store, browser, card = DEFAULT_CARD, now = Date.n
     try {
       await browser.clickTextSend(scope,sourcePlatformTimeMs);
       const receiptBudgetDeadlineMs=now()+2000;
+      if (deferReceipt) return { state: 'submitted',
+        settlement: settleWithoutNavigation(intentId, scope, sourcePlatformTimeMs, startedAtMs, intentId, receiptBudgetDeadlineMs) };
       const receipt = await browser.waitForReceipt(store.getIntent(intentId), { startedAtMs,receiptGroupId:intentId,receiptBudgetDeadlineMs });
       const initial = await finalize(intentId, scope, sourcePlatformTimeMs, receipt, startedAtMs);
       return await retryVerification(intentId, scope, sourcePlatformTimeMs, startedAtMs, initial,receiptBudgetDeadlineMs);
@@ -181,7 +206,7 @@ export function createSender({ store, browser, card = DEFAULT_CARD, now = Date.n
   }
 
 
-  async function sendTextAndCard(textIntentId, cardIntentId, scope, sourcePlatformTimeMs) {
+  async function sendTextAndCard(textIntentId, cardIntentId, scope, sourcePlatformTimeMs, { deferReceipt = false } = {}) {
     const textIntent = store.getIntent(textIntentId), cardIntent = store.getIntent(cardIntentId);
     if (textIntent.kind !== 'text' || textIntent.state !== OutboxState.PREPARED ||
         cardIntent.kind !== 'card' || cardIntent.state !== OutboxState.PREPARED) throw new Error('intent_not_prepared');
@@ -227,6 +252,12 @@ export function createSender({ store, browser, card = DEFAULT_CARD, now = Date.n
       return { state: 'uncertain', text: { state: 'uncertain', intent: store.getIntent(textIntentId) }, card: { state: 'uncertain', intent: store.getIntent(cardIntentId) } };
     }
     const receiptGroupId=`${textIntentId}:${cardIntentId}`,receiptBudgetDeadlineMs=now()+2000;
+    if (deferReceipt) {
+      const settle = (id, startedAtMs) => settleWithoutNavigation(id, scope, sourcePlatformTimeMs, startedAtMs, receiptGroupId, receiptBudgetDeadlineMs);
+      const settlement = Promise.all([settle(textIntentId, textStartedAtMs), settle(cardIntentId, cardStartedAtMs)])
+        .then(([text, card]) => ({ state: text.state === 'sent' && card.state === 'sent' ? 'sent' : 'uncertain', text, card }));
+      return { state: 'submitted', settlement };
+    }
     let [text, card] = await Promise.all([
       (async()=>finalize(textIntentId,scope,sourcePlatformTimeMs,await browser.waitForReceipt(store.getIntent(textIntentId),{startedAtMs:textStartedAtMs,receiptGroupId,receiptBudgetDeadlineMs}),textStartedAtMs))(),
       (async()=>finalize(cardIntentId,scope,sourcePlatformTimeMs,await browser.waitForReceipt(store.getIntent(cardIntentId),{startedAtMs:cardStartedAtMs,receiptGroupId,receiptBudgetDeadlineMs}),cardStartedAtMs))(),

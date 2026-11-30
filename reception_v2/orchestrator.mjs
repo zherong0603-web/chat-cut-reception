@@ -94,6 +94,23 @@ export function createOrchestrator(deps) {
   let busyObservation = null;
   let observationInFlight = false;
   const firstOpenings = new Map();
+  const receiptJobs = new Set();
+  const pendingTurns = new Set();
+
+  function trackReceipt(settlement, finish, turnId) {
+    pendingTurns.add(turnId);
+    const job = settlement.then(finish).catch(() => {
+      console.error('reception_receipt_settlement_failed');
+    }).finally(() => {
+      receiptJobs.delete(job);
+      pendingTurns.delete(turnId);
+    });
+    receiptJobs.add(job);
+  }
+
+  async function drainReceipts() {
+    await Promise.all(receiptJobs);
+  }
 
   async function observeBusyOpening() {
     const active = busyObservation;
@@ -246,6 +263,11 @@ export function createOrchestrator(deps) {
       if(!sourceTimeEligible(turn.openedAtMs))return {state:'outside_inbound_reply_window',skipped:true};
       if (turn.state !== ConversationState.CHATTING && turn.attemptCount > 0) return { state: turn.state, skipped: true };
       if (turn.attemptCount >= 3) return { state: turn.state, reason: 'turn_attempt_limit_reached' };
+      if (pendingTurns.has(turn.turnId) || (turn.attemptCount > 0 &&
+          deps.store.listIntents(turn.turnId).some(intent => intent.content !== CARD_CLICK_ACK_TEXT && ['sending','uncertain'].includes(intent.state)))) {
+        return { state: turn.state, skipped: 'existing_unresolved_submission' };
+      }
+
 
       const nativeOutboundTexts=(scope.messages||[]).filter(message=>message.direction==='right'&&message.type==='TEXT'&&typeof message.text==='string')
         .map(message=>message.text).filter(Boolean);
@@ -270,63 +292,72 @@ export function createOrchestrator(deps) {
         return { state: ConversationState.NEEDS_HUMAN, reason: 'duplicate_generated_reply_prevented', turn, reply };
       }
       busyObservation = { uid: row.uid, sinceMs: scopeReadAtMs, known: observedInboundIds };
-      let textResult, cardIntent = null, cardResult = null, bothWithinTwoSeconds = null, bothWithinThreeSeconds = null, pairOutsideWindow = false;
+      let cardIntent = null;
       if (reply.offerCard && !nativeCardAlreadySent) {
         try {
           cardIntent = deps.store.createIntent({ turnId: turn.turnId, kind: 'card', payload: { cardTitle: card.title } });
         } catch (error) {
           if (error?.message !== 'duplicate_outbound_content') throw error;
         }
-        if (cardIntent) {
-          const pair = await deps.sender.sendTextAndCard(textIntent.intentId, cardIntent.intentId, scope, turn.openedAtMs);
-          pairOutsideWindow = pair.state === 'outside_reply_hours';
-          textResult = pair.text || { state: pair.state };
-          cardResult = pair.card || { state: pair.state };
-          bothWithinTwoSeconds = pair.withinTwoSeconds; bothWithinThreeSeconds = pair.withinThreeSeconds;
-        } else {
-          textResult = await deps.sender.sendText(textIntent.intentId, scope, turn.openedAtMs);
-          cardResult = { state: 'already_sent_or_blocked', duplicate: true };
+      }
+      const options = { deferReceipt: deps.deferReceipts === true };
+      const submissionState = deps.store.getConversation(scope.accountId, scope.conversationId)?.state;
+      const sent = cardIntent
+        ? await deps.sender.sendTextAndCard(textIntent.intentId, cardIntent.intentId, scope, turn.openedAtMs, options)
+        : await deps.sender.sendText(textIntent.intentId, scope, turn.openedAtMs, options);
+
+      const setOutcome = (state, deferred) => {
+        const current = deps.store.getConversation(scope.accountId, scope.conversationId);
+        if (!deferred || (current?.latestTurnId === turn.turnId && current.state === submissionState &&
+            current.state !== ConversationState.CONTACT_OBTAINED)) {
+          deps.store.setConversationState(scope.accountId, scope.conversationId, state);
         }
-      } else if(nativeCardAlreadySent){
-        textResult=await deps.sender.sendText(textIntent.intentId,scope,turn.openedAtMs);
-        cardResult={state:'already_present_native_history',duplicate:true};
-      } else {
-        textResult = await deps.sender.sendText(textIntent.intentId, scope, turn.openedAtMs);
+        deps.store.setTurnState(turn.turnId, state);
+      };
+
+      const finish = async (result, deferred = false) => {
+        const textResult = cardIntent ? result.text || { state: result.state } : result;
+        const cardResult = cardIntent ? result.card || { state: result.state }
+          : nativeCardAlreadySent ? {state:'already_present_native_history',duplicate:true}
+          : reply.offerCard ? {state:'already_sent_or_blocked',duplicate:true} : null;
+        const pairOutsideWindow = Boolean(cardIntent && result.state === 'outside_reply_hours');
+        const bothWithinTwoSeconds = cardResult&&!cardResult.duplicate?textResult.withinTwoSeconds===true&&cardResult.withinTwoSeconds===true:null;
+        const bothWithinThreeSeconds = cardResult&&!cardResult.duplicate?textResult.withinThreeSeconds===true&&cardResult.withinThreeSeconds===true:null;
+        if (textResult.state === 'send_blocked' || cardResult?.state === 'send_blocked') {
+          setOutcome(ConversationState.SEND_BLOCKED, deferred);
+          await notifyBlocked({ kind: 'send_failed', accountId: scope.accountId, conversationId: scope.conversationId,
+            customer: scope.nickname || row.uid, need: (turn.inboundTexts.at(-1)||'新客户进线'), completed: '平台限制发送', next: '请人工回复客户' });
+          return { state: ConversationState.SEND_BLOCKED, text: textResult, card: cardResult };
+        }
+
+        let fallbackResult = null;
+
+        const sendUncertain = [textResult,cardResult].some(result=>['uncertain','pending','ambiguous','sending'].includes(result?.state));
+        const outsideWindow = pairOutsideWindow || textResult.state === 'outside_reply_hours' || cardResult?.state === 'outside_reply_hours';
+
+        const timingFailed = (textResult.state === 'sent' && textResult.withinThreeSeconds === false) || (cardResult?.state === 'sent' && cardResult.withinThreeSeconds === false);
+        const nextState = reply.needsHuman || sendUncertain || outsideWindow || timingFailed ? ConversationState.NEEDS_HUMAN : reply.nextState===ConversationState.STOPPED ? ConversationState.STOPPED : ConversationState.WAITING_CONTACT;
+        setOutcome(nextState, deferred);
+        if (timingFailed && !sendUncertain) {
+          await enqueue({ kind: 'needs_operator', accountId: scope.accountId, conversationId: scope.conversationId,
+            customer: scope.nickname || row.uid, need: (turn.inboundTexts.at(-1)||'新客户进线'), contact: '暂未取得',
+            completed: '文字和企微卡已发出，但未在3秒内完成平台落库', next: '请检查客户是否已经看到', details: { customerText: (turn.inboundTexts.at(-1)||'新客户进线'), text: textResult, card: cardResult } });
+        } else if (sendUncertain) {
+          await notifyBlocked({ kind: 'send_failed', accountId: scope.accountId, conversationId: scope.conversationId,
+            customer: scope.nickname || row.uid, need: (turn.inboundTexts.at(-1)||'新客户进线'), contact: '暂未取得',
+            completed: '消息可能已经发出，请不要手动重发', next: '请检查原对话或等待客户回复', details: { text: textResult, card: cardResult, fallback: fallbackResult, customerText: (turn.inboundTexts.at(-1)||'新客户进线') } });
+        } else if (reply.needsHuman) {
+          await enqueue({ kind: 'needs_operator', accountId: scope.accountId, conversationId: scope.conversationId,
+            customer: scope.nickname || row.uid, need: (turn.inboundTexts.at(-1)||'新客户进线'), contact: '暂未取得',
+            completed: '已人工接管并回复，业务资料不足', next: '请人工确认客户问题', details: { reply: reply.text, customerText: (turn.inboundTexts.at(-1)||'新客户进线') } });
+        }
+        return { state: nextState, turn, reply, text: textResult, card: cardResult, fallback: fallbackResult, bothWithinTwoSeconds, bothWithinThreeSeconds };
+      };
+      if (sent.state === 'submitted') {
+        trackReceipt(sent.settlement, result => finish(result, true), turn.turnId);
+        return { state: 'submitted', turn, reply };
       }
-
-      bothWithinTwoSeconds=cardResult&&!cardResult.duplicate?textResult.withinTwoSeconds===true&&cardResult.withinTwoSeconds===true:null;
-      bothWithinThreeSeconds=cardResult&&!cardResult.duplicate?textResult.withinThreeSeconds===true&&cardResult.withinThreeSeconds===true:null;
-      if (textResult.state === 'send_blocked' || cardResult?.state === 'send_blocked') {
-        deps.store.setConversationState(scope.accountId, scope.conversationId, ConversationState.SEND_BLOCKED);
-        deps.store.setTurnState(turn.turnId, ConversationState.SEND_BLOCKED);
-        await notifyBlocked({ kind: 'send_failed', accountId: scope.accountId, conversationId: scope.conversationId,
-          customer: scope.nickname || row.uid, need: (turn.inboundTexts.at(-1)||'新客户进线'), completed: '平台限制发送', next: '请人工回复客户' });
-        return { state: ConversationState.SEND_BLOCKED, text: textResult, card: cardResult };
-      }
-
-      let fallbackResult = null;
-
-      const sendUncertain = [textResult,cardResult].some(result=>['uncertain','pending','ambiguous','sending'].includes(result?.state));
-      const outsideWindow = pairOutsideWindow || textResult.state === 'outside_reply_hours' || cardResult?.state === 'outside_reply_hours';
-
-      const timingFailed = (textResult.state === 'sent' && textResult.withinThreeSeconds === false) || (cardResult?.state === 'sent' && cardResult.withinThreeSeconds === false);
-      const nextState = reply.needsHuman || sendUncertain || outsideWindow || timingFailed ? ConversationState.NEEDS_HUMAN : reply.nextState===ConversationState.STOPPED ? ConversationState.STOPPED : ConversationState.WAITING_CONTACT;
-      deps.store.setConversationState(scope.accountId, scope.conversationId, nextState);
-      deps.store.setTurnState(turn.turnId, nextState);
-      if (timingFailed && !sendUncertain) {
-        await enqueue({ kind: 'needs_operator', accountId: scope.accountId, conversationId: scope.conversationId,
-          customer: scope.nickname || row.uid, need: (turn.inboundTexts.at(-1)||'新客户进线'), contact: '暂未取得',
-          completed: '文字和企微卡已发出，但未在3秒内完成平台落库', next: '请检查客户是否已经看到', details: { customerText: (turn.inboundTexts.at(-1)||'新客户进线'), text: textResult, card: cardResult } });
-      } else if (sendUncertain) {
-        await notifyBlocked({ kind: 'send_failed', accountId: scope.accountId, conversationId: scope.conversationId,
-          customer: scope.nickname || row.uid, need: (turn.inboundTexts.at(-1)||'新客户进线'), contact: '暂未取得',
-          completed: '消息可能已经发出，请不要手动重发', next: '请检查原对话或等待客户回复', details: { text: textResult, card: cardResult, fallback: fallbackResult, customerText: (turn.inboundTexts.at(-1)||'新客户进线') } });
-      } else if (reply.needsHuman) {
-        await enqueue({ kind: 'needs_operator', accountId: scope.accountId, conversationId: scope.conversationId,
-          customer: scope.nickname || row.uid, need: (turn.inboundTexts.at(-1)||'新客户进线'), contact: '暂未取得',
-          completed: '已人工接管并回复，业务资料不足', next: '请人工确认客户问题', details: { reply: reply.text, customerText: (turn.inboundTexts.at(-1)||'新客户进线') } });
-      }
-      return { state: nextState, turn, reply, text: textResult, card: cardResult, fallback: fallbackResult, bothWithinTwoSeconds, bothWithinThreeSeconds };
+      return await finish(sent);
     } finally { busyObservation = null; state.processing = false; }
   }
 
@@ -442,5 +473,5 @@ export function createOrchestrator(deps) {
     return { processed: 0, failed, successfulRead: true, reply_window:window };
   }
 
-  return { processRow, pollOnce, observeBusyOpening, sweepVisibleOverdue, takeoverVisiblePlatformAi, deps };
+  return { processRow, pollOnce, observeBusyOpening, drainReceipts, sweepVisibleOverdue, takeoverVisiblePlatformAi, deps };
 }

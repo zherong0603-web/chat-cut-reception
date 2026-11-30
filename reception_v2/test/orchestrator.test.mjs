@@ -479,3 +479,55 @@ test('observes a new customer opening during the prior receipt wait and keeps it
     fs.rmSync(f.dir, { recursive: true, force: true });
   }
 });
+
+test('a distinct opening can submit before old receipts settle without repeating the old turn', async () => {
+  const f = fixture();
+  const row = { uid: u1 };
+  const initial = f.scopeFor(u1);
+  let scope = initial;
+  let settleOld;
+  const oldReceipt = new Promise(resolve => { settleOld = resolve; });
+  const sends = [];
+  const o = createOrchestrator({
+    ...f.orchestrator.deps,
+    deferReceipts: true,
+    selectConversation: async () => scope,
+    composeReply: ({ customerText }) => ({ text: customerText, offerCard: false }),
+    sender: {
+      ...f.sender,
+      sendText: async (id, _scope, _source, options) => {
+        assert.equal(options.deferReceipt, true);
+        sends.push(id);
+        f.store.markSending(id);
+        if (sends.length === 1) return { state: 'submitted', settlement: oldReceipt };
+        f.store.markSent(id);
+        return { state: 'sent', withinThreeSeconds: true };
+      },
+    },
+  });
+  try {
+    const first = await o.processRow(row);
+    assert.equal(first.state, 'submitted');
+    assert.equal((await o.processRow(row)).skipped, 'existing_unresolved_submission');
+    scope = { ...initial, messages: [...initial.messages, {
+      nativeId: 'jarvis-msg-' + u1 + '.' + accountId + '.m2',
+      direction: 'left', type: 'TEXT', text: '墨西哥仓', platformTimeMs: 2200, isCustomerText: true,
+    }] };
+    const followup = await o.processRow(row);
+    assert.equal(followup.state, 'waiting_contact');
+    assert.equal(sends.length, 2);
+    assert.equal(f.store.getIntent(sends[0]).state, 'sending');
+    const intent = f.store.markUncertain(sends[0]);
+    settleOld({ state: 'uncertain', intent });
+    await o.drainReceipts();
+    assert.equal(f.store.getTurn(first.turn.turnId).state, 'needs_human');
+    assert.equal(f.store.getConversation(accountId, u1).state, 'waiting_contact');
+    assert.equal(f.store.getConversation(accountId, u1).latestTurnId, followup.turn.turnId);
+    assert.equal(sends.length, 2);
+  } finally {
+    settleOld({ state: 'uncertain' });
+    await o.drainReceipts();
+    f.store.close();
+    fs.rmSync(f.dir, { recursive: true, force: true });
+  }
+});

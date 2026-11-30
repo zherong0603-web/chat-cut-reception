@@ -269,3 +269,75 @@ test('a confirmed initial text is persisted while its pair card is still awaitin
  try{await textObserved;await new Promise(resolve=>setImmediate(resolve));assert.equal(f.store.getIntent(text.intentId).state,'sent');assert.equal(f.store.getIntent(card.intentId).state,'sending');}
  finally{releaseCard();await sending;f.store.close();fs.rmSync(f.dir,{recursive:true,force:true});}
 });
+
+test('deferred pair releases the sender while strict receipts remain unresolved', async () => {
+  const f = fixture();
+  f.browser.state.manual = true;
+  const text = f.store.createIntent({turnId:f.turn.turnId,kind:'text',content:'收到'});
+  const card = f.store.createIntent({turnId:f.turn.turnId,kind:'card',payload:{cardTitle:'企微_运去哪海外仓（企微）'}});
+  const read = f.browser.waitForReceipt;
+  let release;
+  const gate = new Promise(resolve => { release=resolve; });
+  f.browser.waitForReceipt = async (...args) => { await gate; return read(...args); };
+  try {
+    const submission = f.sender.sendTextAndCard(text.intentId,card.intentId,f.scope,1000,{deferReceipt:true});
+    await new Promise(resolve => setImmediate(resolve));
+    assert.equal(await Promise.race([submission.then(x=>x.state), Promise.resolve('blocked').then(x=>x)]),'submitted');
+    const result=await submission;
+    assert.equal(f.store.getIntent(text.intentId).state,'sending');
+    assert.equal(f.store.getIntent(card.intentId).state,'sending');
+    release();
+    assert.equal((await result.settlement).state,'sent');
+    assert.equal(f.browser.calls.filter(x=>x==='text'||x==='click-card').length,2);
+  } finally {
+    release();
+    await new Promise(resolve => setImmediate(resolve));
+    f.store.close();
+    fs.rmSync(f.dir,{recursive:true,force:true});
+  }
+});
+
+test('deferred text uses one bounded verification and preserves uncertainty without page reload', async () => {
+  const f = fixture({ receipt: { serverStatus: 'pending' } });
+  f.browser.state.manual = true;
+  const read = f.browser.waitForReceipt;
+  let checks = 0;
+  let reloads = 0;
+  f.browser.refreshConversation = async () => { reloads++; };
+  f.browser.waitForReceipt = async (intent, options) => {
+    checks++;
+    assert.equal(options.receiptBudgetDeadlineMs, 4000);
+    return read(intent);
+  };
+  try {
+    const intent = f.store.createIntent({turnId:f.turn.turnId,kind:'text',content:'收到'});
+    const send = await f.sender.sendText(intent.intentId,f.scope,1000,{deferReceipt:true});
+    assert.equal((await send.settlement).state,'uncertain');
+    assert.equal(f.store.getIntent(intent.intentId).state,'uncertain');
+    assert.equal(checks,1);
+    assert.equal(reloads,0);
+  } finally {
+    f.store.close();
+    fs.rmSync(f.dir,{recursive:true,force:true});
+  }
+});
+
+test('deferred verification can use a late strict receipt from the cache without a reload', async () => {
+  const f = fixture();
+  f.browser.state.manual = true;
+  const strictReceipt = f.browser.waitForReceipt;
+  f.browser.waitForReceipt = async () => ({ serverStatus:'pending' });
+  let cacheReads = 0;
+  f.browser.peekReceipt = async intent => ++cacheReads === 1 ? {serverStatus:'pending'} : strictReceipt(intent);
+  f.browser.refreshConversation = async () => assert.fail('receipt verification reloaded the active page');
+  try {
+    const intent = f.store.createIntent({turnId:f.turn.turnId,kind:'text',content:'收到'});
+    const sent = await f.sender.sendText(intent.intentId,f.scope,1000,{deferReceipt:true});
+    assert.equal((await sent.settlement).state,'sent');
+    assert.equal(cacheReads,2);
+    assert.equal(f.browser.calls.filter(x=>x==='text').length,1);
+  } finally {
+    f.store.close();
+    fs.rmSync(f.dir,{recursive:true,force:true});
+  }
+});
