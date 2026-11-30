@@ -106,7 +106,16 @@ export function createRuntime({runtimeDir,accountId,armed=false,pilotOne=false,d
       lastError=null;return writeHealth({successfulRead:true,candidates:result.rows?.length??0,sendState:'read_only',replyWindow:result?.reply_window||null});
     }catch(error){lastError=error.message;return writeHealth({sendState:isFatalBrowserError(error)?'browser_recovery_failed':'idle',error:error.message});}
   }
-  function tick(){if(currentTick)return currentTick;currentTick=runTick().finally(()=>{currentTick=null;});return currentTick;}
+  function tick() {
+    if (currentTick) {
+      if (armed && deps.orchestrator?.observeBusyOpening) {
+        void Promise.resolve().then(() => deps.orchestrator.observeBusyOpening()).catch(() => {});
+      }
+      return currentTick;
+    }
+    currentTick = runTick().finally(() => { currentTick = null; });
+    return currentTick;
+  }
   async function start(){
     if(browser)return status();
     if(!release)release=acquireRuntimeLock(runtimeDir);startedAt=new Date().toISOString();

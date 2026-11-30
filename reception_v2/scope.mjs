@@ -30,12 +30,12 @@ export function validateConversationScope(snapshot, expected) {
     messages, profileFields: Array.isArray(snapshot.profileFields) ? snapshot.profileFields : [] };
 }
 
-export async function readConversation(page, expected, uid) {
+export async function readConversation(page, expected, uid, { observationOnly = false } = {}) {
   if (!page || typeof page.evaluate !== 'function') throw new TypeError('existing_page_required');
   let lastError;
   const hydrationDeadline=Date.now()+4000;
-  for (let attempt = 0; attempt < 40; attempt++) {
-  const snapshot = await page.evaluate(({ accountId, uid }) => {
+  for (let attempt = 0; attempt < (observationOnly ? 1 : 40); attempt++) {
+  const snapshot = await page.evaluate(({ accountId, uid, observationOnly }) => {
     const rendered = el => el?.checkVisibility ? el.checkVisibility({ checkOpacity: true, checkVisibilityCSS: true }) : Boolean(el?.getClientRects?.().length);
     const text = el => String(el?.innerText || '').trim();
     const active = Array.from(document.querySelectorAll('.sx-contact-item.active')).filter(rendered);
@@ -57,24 +57,26 @@ export async function readConversation(page, expected, uid) {
       const native = Array.from(root.querySelectorAll('[id^="jarvis-msg-"]')).find(el => el.id === 'jarvis-msg-' + pair);
       if (!native || !rendered(native)) continue;
       const directions = ['left', 'right', 'center'].filter(value => (native.getAttribute('class') || '').split(/\s+/).includes(value));
+      const type = native.getAttribute('data-msg-type') || '';
+      if (observationOnly && (directions.length !== 1 || directions[0] !== 'left' || type !== 'TEXT')) continue;
       const sourceHeader = native.parentElement?.previousElementSibling;
       const ai = Array.from(root.querySelectorAll('*')).filter(rendered).some(el => !native.contains(el) && text(el) === '该消息由AI小助手发送');
       const system = text(sourceHeader?.firstElementChild) === '该消息由系统发送';
       messages.push({ nativeId: native.id, direction: directions.length === 1 ? directions[0] : 'unknown',
-        type: native.getAttribute('data-msg-type') || '', text: text(native), platformTimeMs: Number(native.getAttribute('data-timestamp')),
+        type, ...(observationOnly ? {} : { text: text(native) }), platformTimeMs: Number(native.getAttribute('data-timestamp')),
         ai, system });
     }
     return { origin: location.origin, pathname: location.pathname, title: document.title, activeKey: key,
       profileUid, headerNickname: headers.length === 1 ? text(headers[0]) : null,
       rowNickname: text(row.querySelector('.nick-name')) || null, messages,
-      profileFields: Array.from(document.querySelectorAll('.information-source-wrap .info-item, .customer-info-wrap .info-item')).filter(rendered).map(item => {
+      profileFields: observationOnly ? [] : Array.from(document.querySelectorAll('.information-source-wrap .info-item, .customer-info-wrap .info-item')).filter(rendered).map(item => {
         const input=item.querySelector('.info-item-value-wrap input');
         const value=input ? String(input.value||input.getAttribute('placeholder')||'').trim() : text(item.querySelector('.info-item-value-wrap'));
         return { label: text(item.querySelector('.info-item-title')), value, visible: true, masked: /[*＊]/.test(value) };
       }) };
-  }, { accountId: expected.accountId, uid });
+  }, { accountId: expected.accountId, uid, observationOnly });
   if (snapshot?.error) throw new Error(snapshot.error);
-  if(snapshot?.messages?.length===0&&snapshot.activeKey===`Total-${uid}`){
+  if(!observationOnly&&snapshot?.messages?.length===0&&snapshot.activeKey===`Total-${uid}`){
     lastError=new Error('conversation_messages_not_hydrated');
     if(Date.now()<hydrationDeadline){
       if(typeof page.waitForTimeout==='function')await page.waitForTimeout(50);
@@ -87,7 +89,7 @@ export async function readConversation(page, expected, uid) {
   catch (error) {
     lastError = error;
     const activeMatch = /^(?:Total|Active)-([a-f0-9]{24})$/.exec(snapshot.activeKey || '');
-    if (activeMatch?.[1] !== uid || !['profile_uid_mismatch','nickname_mismatch','account_title_mismatch'].includes(error.message)) throw error;
+    if (observationOnly || activeMatch?.[1] !== uid || !['profile_uid_mismatch','nickname_mismatch','account_title_mismatch'].includes(error.message)) throw error;
     await new Promise(resolve => setTimeout(resolve, 100));
   }
   }

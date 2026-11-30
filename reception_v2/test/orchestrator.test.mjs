@@ -415,3 +415,67 @@ test('a slow native hydration can recover on the cooled-down read without a side
  }
  finally{f.store.close();fs.rmSync(f.dir,{recursive:true,force:true});}
 });
+
+test('observes a new customer opening during the prior receipt wait and keeps its true observation time', async () => {
+  const f = fixture();
+  let release, signalWaiting;
+  const held = new Promise(resolve => { release = resolve; });
+  const started = new Promise(resolve => { signalWaiting = resolve; });
+  const initial = f.scopeFor(u1);
+  const followup = {
+    nativeId: 'jarvis-msg-' + u1 + '.' + accountId + '.m2',
+    direction: 'left', type: 'TEXT', text: '想问墨西哥仓', platformTimeMs: 2200, isCustomerText: true,
+  };
+  let now = 2000;
+  let selected = initial;
+  let probe = initial;
+  let sends = 0;
+  const reply = { text: '收到', needsHuman: false, offerCard: false };
+  const o = createOrchestrator({
+    ...f.orchestrator.deps,
+    now: () => now,
+    sleep: async () => {},
+    selectConversation: async () => selected,
+    readActiveCustomerOpenings: async () => probe,
+    composeReply: ({ customerText }) => ({ ...reply, text: customerText }),
+    sender: {
+      ...f.sender,
+      sendText: async () => {
+        sends++;
+        if (sends === 1) { signalWaiting(); await held; }
+        return { state: 'sent', withinThreeSeconds: true };
+      },
+    },
+  });
+  const row = { uid: u1 };
+  const first = o.processRow(row);
+  try {
+    await started;
+    now = 2300;
+    probe = { ...initial, conversationId: u2, messages: [followup] };
+    await o.observeBusyOpening();
+    now = 2450;
+    probe = { ...initial, messages: [...initial.messages, followup] };
+    await o.observeBusyOpening();
+    assert.equal(sends, 1);
+    assert.equal(f.store.db.prepare('SELECT count(*) AS n FROM events').get().n, 1);
+    await assert.rejects(() => o.processRow(row), /orchestrator_busy/);
+    now = 7600;
+    release();
+    await first;
+    selected = probe;
+    const beforeIngest = Date.now();
+    await o.processRow(row);
+    const event = f.store.db.prepare('SELECT evidence_json, detected_at_ms FROM events WHERE event_id=?').get(followup.nativeId);
+    assert.ok(event.detected_at_ms >= beforeIngest);
+    assert.deepEqual(JSON.parse(event.evidence_json), {
+      first_native_observation_at_ms: 2450, first_native_observation_source: 'busy_conversation',
+    });
+    assert.equal(sends, 2);
+  } finally {
+    release();
+    await first;
+    f.store.close();
+    fs.rmSync(f.dir, { recursive: true, force: true });
+  }
+});

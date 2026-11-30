@@ -91,6 +91,34 @@ export function createOrchestrator(deps) {
   const enqueue=async input=>stopping()?null:deps.notifier.enqueue(input);
   const notifyBlocked=async input=>stopping()?null:deps.notifier.notifyBlocked(input);
 
+  let busyObservation = null;
+  let observationInFlight = false;
+  const firstOpenings = new Map();
+
+  async function observeBusyOpening() {
+    const active = busyObservation;
+    if (!active || observationInFlight || stopping() || !replyWindow().allowed || !deps.readActiveCustomerOpenings) return;
+    observationInFlight = true;
+    try {
+      const scope = await deps.readActiveCustomerOpenings(active.uid);
+      const observedAtMs = clock();
+      if (busyObservation !== active || stopping() || !replyWindow().allowed ||
+          scope?.accountId !== deps.accountId || scope.conversationId !== active.uid) return;
+      for (const message of sourceMessages(scope)) {
+        if (!message.isCustomerText || active.known.has(message.nativeId) ||
+            message.platformTimeMs < active.sinceMs || message.platformTimeMs > observedAtMs ||
+            firstOpenings.has(message.nativeId)) continue;
+        firstOpenings.set(message.nativeId, { platformTimeMs: message.platformTimeMs, observedAtMs });
+        if (firstOpenings.size > 64) firstOpenings.delete(firstOpenings.keys().next().value);
+      }
+    } catch {
+      // The active conversation may be rehydrating while receipt verification reloads the page.
+    } finally {
+      observationInFlight = false;
+    }
+  }
+
+
   async function processRow(row, { contactOnly = false } = {}) {
     if (!row || typeof row.uid !== 'string') throw new TypeError('sidebar_row_required');
     const window=replyWindow();if(!window.allowed)return {state:'outside_reply_hours',skipped:true,reply_window:window};
@@ -102,6 +130,7 @@ export function createOrchestrator(deps) {
         return { state: ConversationState.CONTACT_OBTAINED, skipped: 'contact_already_handed_off' };
       }
       let scope = await deps.selectConversation(row.uid);
+      let scopeReadAtMs = clock();
       if (!scope || scope.conversationId !== row.uid) throw new Error('selected_scope_mismatch');
       const currentNativeClick=deps.replySchedule?nativeCardClick(scope):null;
       const cardClickedToday=cardClickCandidate&&(!deps.replySchedule||Boolean(currentNativeClick));
@@ -175,8 +204,25 @@ export function createOrchestrator(deps) {
       const inbound = activeInboundMessages(scope);
       let turn = null;
       const observedInboundIds=new Set();
-      const ingestVisible=()=>{let changed=false;for (const message of sourceMessages(scope)) {if(!observedInboundIds.has(message.nativeId))changed=true;observedInboundIds.add(message.nativeId);turn = deps.store.ingestInbound({ accountId: scope.accountId, conversationId: scope.conversationId,
-        eventId: message.nativeId, text: message.isEntryHint ? '' : message.text, type: message.isEntryHint ? 'NEW_VISITOR' : 'CUSTOMER_MESSAGE', platformTimeMs: message.platformTimeMs, nickname: scope.nickname,minTurnOpenedAtMs:sourceWindowStart() });}return changed;};
+      const ingestVisible = () => {
+        let changed = false;
+        for (const message of sourceMessages(scope)) {
+          if (!observedInboundIds.has(message.nativeId)) changed = true;
+          observedInboundIds.add(message.nativeId);
+          const early = firstOpenings.get(message.nativeId);
+          const firstObservedDuringSend = early?.platformTimeMs === message.platformTimeMs && early.observedAtMs < scopeReadAtMs;
+          const evidence = message.isCustomerText && scopeReadAtMs >= message.platformTimeMs ? {
+            first_native_observation_at_ms: firstObservedDuringSend ? early.observedAtMs : scopeReadAtMs,
+            first_native_observation_source: firstObservedDuringSend ? 'busy_conversation' : 'processing_scope',
+          } : {};
+          turn = deps.store.ingestInbound({ accountId: scope.accountId, conversationId: scope.conversationId,
+            eventId: message.nativeId, text: message.isEntryHint ? '' : message.text,
+            type: message.isEntryHint ? 'NEW_VISITOR' : 'CUSTOMER_MESSAGE',
+            platformTimeMs: message.platformTimeMs, nickname: scope.nickname, minTurnOpenedAtMs: sourceWindowStart(), evidence });
+          firstOpenings.delete(message.nativeId);
+        }
+        return changed;
+      };
       ingestVisible();
       if (!turn && row.needsReply === true && !deps.replySchedule) {
         const anchor=`sidebar-overdue:${scope.accountId}:${scope.conversationId}:${row.time||''}:${row.preview||''}`;
@@ -190,6 +236,7 @@ export function createOrchestrator(deps) {
       while (turn && probeAtMs > clock()) {
         await sleep(probeAtMs - clock());
         scope = await deps.selectConversation(row.uid);
+        scopeReadAtMs = clock();
         if (!scope || scope.conversationId !== row.uid) throw new Error('selected_scope_mismatch');
         if(!ingestVisible())break;
         probeAtMs=Math.min(turn?.quietUntilMs ?? clock(),clock()+250);
@@ -222,6 +269,7 @@ export function createOrchestrator(deps) {
           completed: '为避免重复回复，本次没有再次发送', next: '请人工回复客户的新问题' });
         return { state: ConversationState.NEEDS_HUMAN, reason: 'duplicate_generated_reply_prevented', turn, reply };
       }
+      busyObservation = { uid: row.uid, sinceMs: scopeReadAtMs, known: observedInboundIds };
       let textResult, cardIntent = null, cardResult = null, bothWithinTwoSeconds = null, bothWithinThreeSeconds = null, pairOutsideWindow = false;
       if (reply.offerCard && !nativeCardAlreadySent) {
         try {
@@ -279,7 +327,7 @@ export function createOrchestrator(deps) {
           completed: '已人工接管并回复，业务资料不足', next: '请人工确认客户问题', details: { reply: reply.text, customerText: (turn.inboundTexts.at(-1)||'新客户进线') } });
       }
       return { state: nextState, turn, reply, text: textResult, card: cardResult, fallback: fallbackResult, bothWithinTwoSeconds, bothWithinThreeSeconds };
-    } finally { state.processing = false; }
+    } finally { busyObservation = null; state.processing = false; }
   }
 
   async function takeoverRows(sourceRows, { maxRows = Infinity, requireMarked = true } = {}) {
@@ -394,5 +442,5 @@ export function createOrchestrator(deps) {
     return { processed: 0, failed, successfulRead: true, reply_window:window };
   }
 
-  return { processRow, pollOnce, sweepVisibleOverdue, takeoverVisiblePlatformAi, deps };
+  return { processRow, pollOnce, observeBusyOpening, sweepVisibleOverdue, takeoverVisiblePlatformAi, deps };
 }

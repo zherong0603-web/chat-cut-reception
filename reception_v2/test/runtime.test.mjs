@@ -166,3 +166,36 @@ test('health publication logs one permission failure and one recovery without ch
     try { await runtime.stop(); } finally { fs.rmSync(dir, { recursive: true, force: true }); }
   }
 });
+
+test('busy polling still samples the active conversation without starting another send tick', async () => {
+  const dir = root();
+  let releasePoll;
+  const held = new Promise(resolve => { releasePoll = resolve; });
+  let polls = 0;
+  let observations = 0;
+  const runtime = createRuntime({
+    runtimeDir: dir, accountId: 'a', armed: true,
+    deps: {
+      launchBrowser: async () => ({}), closeBrowser: async () => {},
+      orchestrator: {
+        sweepVisibleOverdue: async () => ({ successfulRead: true }),
+        pollOnce: async () => { polls++; return held; },
+        observeBusyOpening: async () => { observations++; },
+      },
+    },
+  });
+  try {
+    await runtime.start();
+    const first = runtime.tick();
+    assert.equal(runtime.tick(), first);
+    await new Promise(resolve => setImmediate(resolve));
+    assert.equal(polls, 1);
+    assert.equal(observations, 1);
+    releasePoll({ successfulRead: true });
+    await first;
+  } finally {
+    releasePoll({ successfulRead: true });
+    await runtime.stop();
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
