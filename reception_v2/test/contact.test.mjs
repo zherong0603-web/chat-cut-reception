@@ -33,11 +33,14 @@ test('native wecom added and submitted lead card stop acquisition',()=>{
   assert.deepEqual(values.map(x=>x.kind),['wecom_added','lead_submitted']);
 });
 test('customer explicitly saying already added becomes an immediate terminal contact',()=>{
-  for(const text of ['已加','加了','已经添加了','已加企微','已经添加企业微信','我已经加了','我加了','我已经添加企业微信了','我加上了']){
+  for(const text of ['已加','加了','加过了','已经添加了','已加企微','已经添加企业微信','我已经加了','我加了','我已经添加企业微信了','我加上了']){
     const values=extractContacts(expected,{...scoped,profileFields:[],customerMessages:[{text,isCustomerText:true}]});
     assert.equal(values.some(value=>value.kind==='wecom_added'&&value.verified===true),true,text);
   }
-  assert.equal(extractContacts(expected,{...scoped,profileFields:[],customerMessages:[{text:'我加了价格',isCustomerText:true}]}).some(value=>value.kind==='wecom_added'),false);
+  for (const text of ['我加了价格', '加 10kg 再报价', '我没有 加 企微', '要不要 加 企微', '加了？', '我加了，结果加错人了，麻烦报个价']) {
+    const values = extractContacts(expected, { ...scoped, profileFields: [], customerMessages: [{ text, isCustomerText: true }] });
+    assert.equal(values.some(value => value.kind === 'wecom_added'), false, text);
+  }
 });
 test('profile reader waits for lazy-loaded contact panel before returning',async()=>{
   let panelReady=false,profileReads=0;

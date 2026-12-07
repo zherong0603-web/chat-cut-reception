@@ -1,6 +1,7 @@
+import { isContactAdded } from './responder.mjs';
+
 const phonePattern = /(?<!\d)(1[3-9]\d(?:[\s-]?\d){8})(?!\d)/;
 const maskedPattern = /[*＊]/;
-const contactAddedPattern = /(?:^|[\s,，。.!！])(?:我)?(?:已经|已|刚)?(?:加(?:了|上|入)?|添加(?:了)?)(?:企微|企业微信)?(?:了)?(?:[\s,，。.!！]|$)/;
 
 function cleanPhone(value) { return value.replace(/[\s-]/g, ''); }
 function addContact(target, seen, accountId, conversationId, kind, value, source, verified = true) {
@@ -31,7 +32,7 @@ export function extractContacts(expected, observation) {
   for (const message of observation?.customerMessages || []) {
     if (message.isCustomerText !== true || message.visible === false) continue;
     const text = String(message.text || message.value || '');
-    if (contactAddedPattern.test(text)) addContact(result, seen, expected.accountId, expected.conversationId, 'wecom_added', '客户说已添加企微', 'customer_message');
+    if (isContactAdded(text)) addContact(result, seen, expected.accountId, expected.conversationId, 'wecom_added', '客户说已添加企微', 'customer_message');
     const phone = text.match(phonePattern);
     if (phone) addContact(result, seen, expected.accountId, expected.conversationId, 'phone', cleanPhone(phone[1]), 'customer_message',
       /(?:手机号|电话)(?:是|为|:|：)?\s*1[3-9]\d/.test(text));

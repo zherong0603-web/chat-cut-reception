@@ -2,7 +2,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import crypto from 'node:crypto';
 import { DatabaseSync } from 'node:sqlite';
-import { contentHash, ConversationState, OutboxState, normalizeText, TURN_WINDOW_MS } from './domain.mjs';
+import { CARD_CLICK_ACK_TEXT, contentHash, ConversationState, OutboxState, normalizeText, TURN_WINDOW_MS } from './domain.mjs';
 
 function nowIso() { return new Date().toISOString(); }
 function transaction(db, fn) {
@@ -199,6 +199,33 @@ class V2Database {
   listConversationOutboundTexts(accountId, conversationId) {
     return this.db.prepare("SELECT content FROM outbox WHERE account_id=? AND conversation_id=? AND kind IN ('text','contact_fallback') AND content IS NOT NULL ORDER BY created_at")
       .all(accountId, conversationId).map(row => row.content);
+  }
+
+  getProfileWeComAddedAt(accountId, conversationId) {
+    return this.db.prepare(`SELECT MIN(observed_at_ms) AS at FROM contacts WHERE account_id=? AND conversation_id=?
+      AND kind='wecom_added' AND verified=1 AND source='profile'`).get(accountId, conversationId).at;
+  }
+
+  getLatestConfirmedReplyAt(accountId, conversationId) {
+    return this.db.prepare(`SELECT MAX(json_extract(evidence_json,'$.platformTimeMs')) AS at FROM outbox
+      WHERE account_id=? AND conversation_id=? AND kind='text' AND state='sent' AND content<>?
+      AND json_extract(evidence_json,'$.verified')=1`).get(accountId, conversationId, CARD_CLICK_ACK_TEXT).at;
+  }
+
+  getLatestTextSubmissionAt(accountId, conversationId) {
+    return this.db.prepare(`SELECT MAX(submitted_at_ms) AS at FROM outbox
+      WHERE account_id=? AND conversation_id=? AND kind='text' AND content<>?`).get(accountId, conversationId, CARD_CLICK_ACK_TEXT).at;
+  }
+
+  getConversationCardState(accountId, conversationId, cardTitle) {
+    const hash = contentHash(JSON.stringify({ cardTitle }));
+    const row = this.db.prepare(`SELECT state, json_extract(evidence_json,'$.verified') AS verified,
+      json_extract(evidence_json,'$.cardTitle') AS title FROM outbox WHERE account_id=? AND conversation_id=?
+      AND kind='card' AND content_hash=?`).get(accountId, conversationId, hash);
+    if (row) return row.state === OutboxState.SENT && row.verified === 1 && row.title === cardTitle ? 'sent' : 'unconfirmed';
+    const blocked = this.db.prepare(`SELECT 1 FROM legacy_unknown_blacklist WHERE account_id=? AND conversation_id=?
+      AND content_hash=?`).get(accountId, conversationId, hash);
+    return blocked ? 'unconfirmed' : 'available';
   }
 
   listIntents(turnId) {

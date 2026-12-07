@@ -1,7 +1,7 @@
 import { DEFAULT_CARD } from './account-config.mjs';
-import { CARD_CLICK_ACK_TEXT, ConversationState } from './domain.mjs';
+import { CARD_CLICK_ACK_TEXT, ConversationState, normalizeText } from './domain.mjs';
 import { platformTimeInReplyWindow, replyWindowStartMs, sidebarTimeInReplyWindow } from './reply-schedule.mjs';
-import { classifyIntent, isPeerProfile } from './responder.mjs';
+import { classifyIntent, isContactAdded, isPeerProfile } from './responder.mjs';
 
 function activeInboundMessages(scope) {
   return (scope.messages || []).filter(message => message.isCustomerText === true || message.isEntryHint === true)
@@ -68,7 +68,7 @@ export function createOrchestrator(deps) {
   const deferContact=row=>state.contactFailureUntil.set(row.uid,clock()+300_000);
   const completeContactCheck=row=>sourceRecheckFor(row)?deferContact(row):state.contactFailureUntil.delete(row.uid);
   const recordSourceResult=(row,result)=>{
-    if(result.state==='outside_inbound_reply_window'){
+    if(result.state==='outside_inbound_reply_window'||result.reason==='awaiting_new_contact_question'){
       const attempts=Math.min((sourceRecheckFor(row)?.attempts||0)+1,3);
       state.sourceRechecks.set(row.uid,{fingerprint:fingerprint(row),attempts,nextAt:clock()+(attempts===1?250:attempts===2?1000:300_000)});
       if(attempts>=3)deferContact(row);
@@ -76,6 +76,7 @@ export function createOrchestrator(deps) {
     return result;
   };
   const clock=deps.now;
+  const startedAt = clock();
   const replyWindow=()=>deps.replySchedule?.state?.()||{allowed:true,timezone:'Asia/Shanghai',localDate:null,localTime:null,reason:'unrestricted'};
   const sourceWindowOptions=()=>({overrideDates:replyWindow().allDay===true?[replyWindow().overrideDate]:[]});
   const sourceTimeEligible=platformTimeMs=>!deps.replySchedule||platformTimeInReplyWindow(platformTimeMs,clock(),sourceWindowOptions());
@@ -143,16 +144,35 @@ export function createOrchestrator(deps) {
     state.processing = true;
     try {
       const cardClickCandidate=/对方已点击你的企业微信联系卡/.test(String(row.preview||''))&&isTodaySidebarTime(row.time,clock());
-      if (contactOnly && !cardClickCandidate && deps.store.getConversation(deps.accountId, row.uid)?.state === ConversationState.CONTACT_OBTAINED) {
+      const priorState = deps.store.getConversation(deps.accountId, row.uid)?.state;
+      let addedAt = deps.store.getProfileWeComAddedAt(deps.accountId, row.uid) ?? Infinity;
+      let wecomAdded = Number.isFinite(addedAt);
+      if (contactOnly && !cardClickCandidate && priorState === ConversationState.CONTACT_OBTAINED) {
         return { state: ConversationState.CONTACT_OBTAINED, skipped: 'contact_already_handed_off' };
       }
       let scope = await deps.selectConversation(row.uid);
       let scopeReadAtMs = clock();
-      if (!scope || scope.conversationId !== row.uid) throw new Error('selected_scope_mismatch');
+      if (!scope || scope.accountId !== deps.accountId || scope.conversationId !== row.uid) throw new Error('selected_scope_mismatch');
+      const refreshWeComEvidence = () => {
+        const nativeDeclarations = (scope.messages||[]).filter(message => message.isCustomerText &&
+          Number.isFinite(message.platformTimeMs) && message.platformTimeMs <= scopeReadAtMs && isContactAdded(message.text));
+        addedAt = Math.min(addedAt, deps.store.getProfileWeComAddedAt(scope.accountId, scope.conversationId) ?? Infinity,
+          ...nativeDeclarations.map(message => message.platformTimeMs));
+        wecomAdded = Number.isFinite(addedAt);
+      };
+      refreshWeComEvidence();
       const currentNativeClick=deps.replySchedule?nativeCardClick(scope):null;
       const cardClickedToday=cardClickCandidate&&(!deps.replySchedule||Boolean(currentNativeClick));
       if(!contactOnly&&deps.replySchedule&&!scopeReplyEligible(scope))return {state:'outside_inbound_reply_window',skipped:true};
       const currentInbound=activeInboundMessages(scope);
+      const noContactQuestion = row.needsReply === true
+        ? {state:ConversationState.CONTACT_OBTAINED,skipped:true,reason:'awaiting_new_contact_question'}
+        : {state:ConversationState.CONTACT_OBTAINED,skipped:true};
+      if (!contactOnly && priorState === ConversationState.CONTACT_OBTAINED && !cardClickedToday &&
+          !currentInbound.some(message => message.isCustomerText && message.platformTimeMs >= startedAt)) {
+        return noContactQuestion;
+      }
+      if (wecomAdded && [ConversationState.STOPPED, ConversationState.SEND_BLOCKED].includes(priorState)) return {state:priorState,skipped:true};
       const hasCustomerSpeech=currentInbound.some(message=>message.isCustomerText===true);
       const currentCustomerText=currentInbound.filter(message=>message.isCustomerText===true).map(message=>message.text).filter(Boolean).join('\n');
       const peerProfile=isPeerProfile(scope.nickname||row.nickname);
@@ -160,21 +180,22 @@ export function createOrchestrator(deps) {
       const preExcluded=peerProfile||new Set(['peer_cooperation','unsupported_business','personal_shipping']).has(preIntent.kind);
       if(peerProfile&&!hasCustomerSpeech)return {state:ConversationState.STOPPED,reason:'peer_profile_silent'};
       if(contactOnly&&preExcluded)return {state:ConversationState.STOPPED,reason:'excluded_contact_scan_skipped'};
-      if (!contactOnly||cardClickedToday) await deps.sender.enterHumanMode(scope,Math.max(...sourceMessages(scope).map(message=>message.platformTimeMs),...(currentNativeClick?[currentNativeClick.platformTimeMs]:[])));
+      if (!contactOnly || (cardClickedToday && !wecomAdded)) await deps.sender.enterHumanMode(scope,Math.max(...sourceMessages(scope).map(message=>message.platformTimeMs),...(currentNativeClick?[currentNativeClick.platformTimeMs]:[])));
 
       let cardClickAck=null;
-      if(cardClickedToday&&!preExcluded){
+      const acknowledgeCardClick = async () => {
         const clickTime=currentNativeClick?.platformTimeMs??parseSidebarTimeToday(row.time,clock())??clock();
         const eventId=currentNativeClick?.nativeId??`sidebar-card-click:${scope.accountId}:${scope.conversationId}:${row.time||''}:${String(row.preview||'').replace(/\s+/g,'_').slice(0,40)}`;
         if(!sourceTimeEligible(clickTime))return {state:'outside_inbound_reply_window',skipped:true};
         const clickTurn=deps.store.ingestInbound({accountId:scope.accountId,conversationId:scope.conversationId,eventId,text:'',type:'CARD_CLICK',platformTimeMs:clickTime,nickname:scope.nickname,minTurnOpenedAtMs:sourceWindowStart(),evidence:{source:'platform_ui',preview:row.preview}});
         if(!sourceTimeEligible(clickTurn.openedAtMs))return {state:'outside_inbound_reply_window',skipped:true};
+        if (wecomAdded) return;
         const content=CARD_CLICK_ACK_TEXT;
         try{
           const intent=deps.store.createIntent({turnId:clickTurn.turnId,kind:'text',content});
           cardClickAck=await deps.sender.sendText(intent.intentId,scope,clickTurn.openedAtMs);
         }catch(error){if(error?.message!=='duplicate_outbound_content')throw error;cardClickAck={state:'already_acknowledged'};}
-      }
+      };
 
       const observeContacts = async (scoped) => {
         const leadFallback = row.leadSignal === true
@@ -194,7 +215,10 @@ export function createOrchestrator(deps) {
         contacts.push(...observed);
         if (leadFallback && !contacts.some(contact => ['phone', 'wechat', 'wecom_added'].includes(contact.kind))) contacts.push(leadFallback);
         if (!contacts.length) return { contacts };
-        for (const contact of contacts) deps.store.upsertContact(contact);
+        for (const contact of contacts) {
+          if (contact.accountId !== scoped.accountId || contact.conversationId !== scoped.conversationId) throw new Error('contact_scope_mismatch');
+          deps.store.upsertContact({...contact,observedAtMs:contact.observedAtMs ?? clock()});
+        }
         const verified=contacts.filter(contact=>contact.verified!==false), candidates=contacts.filter(contact=>contact.verified===false);
         if(candidates.length){
           const customerMessage=(scoped.messages||[]).filter(message=>message.isCustomerText===true).sort((a,b)=>a.platformTimeMs-b.platformTimeMs).at(-1);
@@ -204,7 +228,9 @@ export function createOrchestrator(deps) {
             completed:'发现疑似联系方式，尚未确认',next:'请核对后联系客户；自动接待继续',details:{candidates,customerText}});
         }
         if(!verified.length)return {contacts,candidates};
-        deps.store.setConversationState(scoped.accountId, scoped.conversationId, ConversationState.CONTACT_OBTAINED);
+        if (![ConversationState.STOPPED, ConversationState.SEND_BLOCKED].includes(priorState)) {
+          deps.store.setConversationState(scoped.accountId, scoped.conversationId, ConversationState.CONTACT_OBTAINED);
+        }
         const customerMessages = (scoped.messages || []).filter(message => message.isCustomerText === true)
           .map(({ nativeId, platformTimeMs, text }) => ({ nativeId, platformTimeMs, text }));
         const customerMessage = customerMessages.sort((a, b) => a.platformTimeMs - b.platformTimeMs).at(-1);
@@ -215,15 +241,51 @@ export function createOrchestrator(deps) {
           completed: '已读取当前客户资料', next: '请销售马上联系客户', details: { contacts: verified, candidates, customerMessages, customerText, customerMessageTimeMs: customerMessage?.platformTimeMs ?? null, customerNativeId: customerMessage?.nativeId ?? null } });
         return { handled: { state: ConversationState.CONTACT_OBTAINED, contacts: verified } };
       };
-      const firstContacts=preExcluded?{handled:null,contacts:[]}:await observeContacts(scope);if(firstContacts.handled)return {...firstContacts.handled,cardClickAck};
+      const firstContacts=preExcluded?{handled:null,contacts:[]}:await observeContacts(scope);
+      refreshWeComEvidence();
+      if (cardClickedToday && !preExcluded) {
+        const skipped = await acknowledgeCardClick();
+        if (skipped) return skipped;
+      }
+      const contactHandoff = {state:ConversationState.CONTACT_OBTAINED,cardClickAck};
+      if (firstContacts.handled && (!wecomAdded || contactOnly || firstContacts.handled.state !== ConversationState.CONTACT_OBTAINED)) {
+        return {...firstContacts.handled,cardClickAck};
+      }
+      if (!wecomAdded && priorState === ConversationState.CONTACT_OBTAINED) return contactHandoff;
+      if (wecomAdded && (contactOnly || [ConversationState.STOPPED, ConversationState.SEND_BLOCKED].includes(priorState))) return contactHandoff;
       if(contactOnly)return { state: 'no_contact' };
 
       const inbound = activeInboundMessages(scope);
       let turn = null;
       const observedInboundIds=new Set();
+      const latestBusinessReplyAt = () => (scope.messages||[]).reduce((latest, message) =>
+        message.direction === 'right' && message.type === 'TEXT' && message.system !== true && message.text && message.text !== CARD_CLICK_ACK_TEXT
+          ? Math.max(latest, message.platformTimeMs) : latest, -Infinity);
+      const lastConfirmedReplyAt = () => Math.max(latestBusinessReplyAt(), deps.store.getLatestConfirmedReplyAt(scope.accountId, scope.conversationId) ?? -Infinity);
+      const scopeBehindSidebar = () => {
+        if (!wecomAdded || !/^\d{2}:\d{2}(?::\d{2})?$/.test(row.time || '')) return false;
+        const rowClock = row.time.length === 5 ? row.time + ':00' : row.time;
+        const sidebarAt = window.localDate ? Date.parse(window.localDate + 'T' + rowClock + '+08:00') : parseSidebarTimeToday(rowClock,clock());
+        const latest = (scope.messages||[]).reduce((mostRecent, message) =>
+          !mostRecent || message.platformTimeMs >= mostRecent.platformTimeMs ? message : mostRecent, null);
+        if (Number.isFinite(sidebarAt) && (!latest || sidebarAt > latest.platformTimeMs)) return true;
+        const preview = normalizeText(row.preview || '').replace(/(?:…+|\.{2,})$/, '').trimEnd();
+        return row.needsReply !== true && latest?.isCustomerText === true && Boolean(preview) &&
+          !normalizeText(latest.text || '').startsWith(preview);
+      };
+      const eligibleMessages = () => {
+        const messages = sourceMessages(scope);
+        if (!wecomAdded) return messages;
+        const lastReply = Math.max(lastConfirmedReplyAt(), deps.store.getLatestTextSubmissionAt(scope.accountId, scope.conversationId) ?? -Infinity);
+        return messages.filter(message => message.isCustomerText === true && message.platformTimeMs >= startedAt &&
+          message.platformTimeMs >= addedAt && message.platformTimeMs > lastReply && message.platformTimeMs <= scopeReadAtMs);
+      };
       const ingestVisible = () => {
         let changed = false;
-        for (const message of sourceMessages(scope)) {
+        const messages = eligibleMessages();
+        const lastConfirmed = wecomAdded ? lastConfirmedReplyAt() : -Infinity;
+        const minTurnOpenedAtMs = Number.isFinite(lastConfirmed) ? Math.max(sourceWindowStart() ?? 0,lastConfirmed+1) : sourceWindowStart();
+        for (const message of messages) {
           if (!observedInboundIds.has(message.nativeId)) changed = true;
           observedInboundIds.add(message.nativeId);
           const early = firstOpenings.get(message.nativeId);
@@ -235,12 +297,14 @@ export function createOrchestrator(deps) {
           turn = deps.store.ingestInbound({ accountId: scope.accountId, conversationId: scope.conversationId,
             eventId: message.nativeId, text: message.isEntryHint ? '' : message.text,
             type: message.isEntryHint ? 'NEW_VISITOR' : 'CUSTOMER_MESSAGE',
-            platformTimeMs: message.platformTimeMs, nickname: scope.nickname, minTurnOpenedAtMs: sourceWindowStart(), evidence });
+            platformTimeMs: message.platformTimeMs, nickname: scope.nickname, minTurnOpenedAtMs, evidence });
           firstOpenings.delete(message.nativeId);
         }
         return changed;
       };
+      if (scopeBehindSidebar()) return noContactQuestion;
       ingestVisible();
+      if (wecomAdded && !turn) return noContactQuestion;
       if (!turn && row.needsReply === true && !deps.replySchedule) {
         const anchor=`sidebar-overdue:${scope.accountId}:${scope.conversationId}:${row.time||''}:${row.preview||''}`;
         const overduePlatformTimeMs=parseSidebarTimeToday(row.time,clock());
@@ -254,17 +318,22 @@ export function createOrchestrator(deps) {
         await sleep(probeAtMs - clock());
         scope = await deps.selectConversation(row.uid);
         scopeReadAtMs = clock();
-        if (!scope || scope.conversationId !== row.uid) throw new Error('selected_scope_mismatch');
+        if (!scope || scope.accountId !== deps.accountId || scope.conversationId !== row.uid) throw new Error('selected_scope_mismatch');
+        if (scopeBehindSidebar()) return noContactQuestion;
         if(!ingestVisible())break;
         probeAtMs=Math.min(turn?.quietUntilMs ?? clock(),clock()+250);
       }
-      const laterContacts=preExcluded?{handled:null,contacts:[]}:await observeContacts(scope);if(laterContacts.handled)return laterContacts.handled;
+      const laterContacts=preExcluded?{handled:null,contacts:[]}:await observeContacts(scope);
+      refreshWeComEvidence();
+      if (laterContacts.handled && (!wecomAdded || laterContacts.handled.state !== ConversationState.CONTACT_OBTAINED)) return laterContacts.handled;
+      if (wecomAdded && (scopeBehindSidebar() || !eligibleMessages().length)) return noContactQuestion;
       if (!turn) return { state: 'no_turn' };
       if(!sourceTimeEligible(turn.openedAtMs))return {state:'outside_inbound_reply_window',skipped:true};
       if (turn.state !== ConversationState.CHATTING && turn.attemptCount > 0) return { state: turn.state, skipped: true };
       if (turn.attemptCount >= 3) return { state: turn.state, reason: 'turn_attempt_limit_reached' };
-      if (pendingTurns.has(turn.turnId) || (turn.attemptCount > 0 &&
-          deps.store.listIntents(turn.turnId).some(intent => intent.content !== CARD_CLICK_ACK_TEXT && ['sending','uncertain'].includes(intent.state)))) {
+      const priorTurnIntents = turn.attemptCount > 0 ? deps.store.listIntents(turn.turnId) : [];
+      if (pendingTurns.has(turn.turnId) || priorTurnIntents.some(intent => intent.content !== CARD_CLICK_ACK_TEXT &&
+          (['sending','uncertain'].includes(intent.state) || (wecomAdded && intent.kind === 'text')))) {
         return { state: turn.state, skipped: 'existing_unresolved_submission' };
       }
 
@@ -272,19 +341,24 @@ export function createOrchestrator(deps) {
       const nativeOutboundTexts=(scope.messages||[]).filter(message=>message.direction==='right'&&message.type==='TEXT'&&typeof message.text==='string')
         .map(message=>message.text).filter(Boolean);
       const nativeCardAlreadySent=(scope.messages||[]).some(message=>message.direction==='right'&&message.type==='CARD'&&String(message.text||'').includes(card.title));
+      const recordedCard = deps.store.getConversationCardState(scope.accountId, scope.conversationId, card.title);
+      const wecomCardState = nativeCardAlreadySent && recordedCard === 'available' ? 'unconfirmed' : recordedCard;
       const priorTexts=[...new Set([...deps.store.listConversationOutboundTexts(scope.accountId,scope.conversationId),...nativeOutboundTexts])];
-      const reply = deps.composeReply({ customerText: turn.inboundTexts.join('\n'), facts: deps.facts, conversationId: scope.conversationId, history: inbound, avoidTexts: priorTexts, nickname: scope.nickname });
+      const request = wecomAdded ? eligibleMessages().filter(message => message.platformTimeMs >= turn.openedAtMs).map(message => message.text) : turn.inboundTexts;
+      const reply = deps.composeReply({ customerText: request.join('\n'), facts: deps.facts, conversationId: scope.conversationId,
+        history: inbound, avoidTexts: priorTexts, nickname: scope.nickname, wecomAdded, wecomCardState });
       if (!reply.text) {
-        deps.store.setConversationState(scope.accountId, scope.conversationId, ConversationState.STOPPED);
-        deps.store.setTurnState(turn.turnId, ConversationState.STOPPED);
-        return { state: ConversationState.STOPPED, needsHuman: reply.needsHuman };
+        const outcome = reply.nextState === ConversationState.CONTACT_OBTAINED ? ConversationState.CONTACT_OBTAINED : ConversationState.STOPPED;
+        deps.store.setConversationState(scope.accountId, scope.conversationId, outcome);
+        deps.store.setTurnState(turn.turnId, outcome);
+        return { state: outcome, needsHuman: reply.needsHuman };
       }
 
       let textIntent;
       try { textIntent = deps.store.createIntent({ turnId: turn.turnId, kind: 'text', content: reply.text }); }
       catch (error) {
         if (error?.message !== 'duplicate_outbound_content') throw error;
-        deps.store.setConversationState(scope.accountId, scope.conversationId, ConversationState.NEEDS_HUMAN);
+        if (!wecomAdded) deps.store.setConversationState(scope.accountId, scope.conversationId, ConversationState.NEEDS_HUMAN);
         deps.store.setTurnState(turn.turnId, ConversationState.NEEDS_HUMAN);
         await enqueue({ kind: 'needs_operator', accountId: scope.accountId, conversationId: scope.conversationId,
           customer: scope.nickname || row.uid, need: turn.inboundTexts.at(-1) || row.preview || '新消息', contact: '暂未取得',
@@ -293,7 +367,7 @@ export function createOrchestrator(deps) {
       }
       busyObservation = { uid: row.uid, sinceMs: scopeReadAtMs, known: observedInboundIds };
       let cardIntent = null;
-      if (reply.offerCard && !nativeCardAlreadySent) {
+      if (!wecomAdded && reply.offerCard && wecomCardState === 'available') {
         try {
           cardIntent = deps.store.createIntent({ turnId: turn.turnId, kind: 'card', payload: { cardTitle: card.title } });
         } catch (error) {
@@ -308,9 +382,12 @@ export function createOrchestrator(deps) {
 
       const setOutcome = (state, deferred) => {
         const current = deps.store.getConversation(scope.accountId, scope.conversationId);
-        if (!deferred || (current?.latestTurnId === turn.turnId && current.state === submissionState &&
-            current.state !== ConversationState.CONTACT_OBTAINED)) {
-          deps.store.setConversationState(scope.accountId, scope.conversationId, state);
+        const canSetConversation = !deferred || (current?.latestTurnId === turn.turnId && current.state === submissionState &&
+            (wecomAdded || current.state !== ConversationState.CONTACT_OBTAINED));
+        const conversationState = wecomAdded && ![ConversationState.SEND_BLOCKED, ConversationState.STOPPED].includes(state)
+          ? ConversationState.CONTACT_OBTAINED : state;
+        if (canSetConversation && (!wecomAdded || current.state !== conversationState)) {
+          deps.store.setConversationState(scope.accountId, scope.conversationId, conversationState);
         }
         deps.store.setTurnState(turn.turnId, state);
       };
@@ -318,7 +395,7 @@ export function createOrchestrator(deps) {
       const finish = async (result, deferred = false) => {
         const textResult = cardIntent ? result.text || { state: result.state } : result;
         const cardResult = cardIntent ? result.card || { state: result.state }
-          : nativeCardAlreadySent ? {state:'already_present_native_history',duplicate:true}
+          : !wecomAdded && nativeCardAlreadySent ? {state:'already_present_native_history',duplicate:true}
           : reply.offerCard ? {state:'already_sent_or_blocked',duplicate:true} : null;
         const pairOutsideWindow = Boolean(cardIntent && result.state === 'outside_reply_hours');
         const bothWithinTwoSeconds = cardResult&&!cardResult.duplicate?textResult.withinTwoSeconds===true&&cardResult.withinTwoSeconds===true:null;
@@ -336,12 +413,13 @@ export function createOrchestrator(deps) {
         const outsideWindow = pairOutsideWindow || textResult.state === 'outside_reply_hours' || cardResult?.state === 'outside_reply_hours';
 
         const timingFailed = (textResult.state === 'sent' && textResult.withinThreeSeconds === false) || (cardResult?.state === 'sent' && cardResult.withinThreeSeconds === false);
-        const nextState = reply.needsHuman || sendUncertain || outsideWindow || timingFailed ? ConversationState.NEEDS_HUMAN : reply.nextState===ConversationState.STOPPED ? ConversationState.STOPPED : ConversationState.WAITING_CONTACT;
+        const nextState = reply.needsHuman || sendUncertain || outsideWindow || timingFailed ? ConversationState.NEEDS_HUMAN :
+          reply.nextState===ConversationState.STOPPED ? ConversationState.STOPPED : wecomAdded ? ConversationState.CONTACT_OBTAINED : ConversationState.WAITING_CONTACT;
         setOutcome(nextState, deferred);
         if (timingFailed && !sendUncertain) {
           await enqueue({ kind: 'needs_operator', accountId: scope.accountId, conversationId: scope.conversationId,
             customer: scope.nickname || row.uid, need: (turn.inboundTexts.at(-1)||'新客户进线'), contact: '暂未取得',
-            completed: '文字和企微卡已发出，但未在3秒内完成平台落库', next: '请检查客户是否已经看到', details: { customerText: (turn.inboundTexts.at(-1)||'新客户进线'), text: textResult, card: cardResult } });
+            completed: cardIntent ? '文字和企微卡已发出，但未在3秒内完成平台落库' : '文字已发出，但未在3秒内完成平台落库', next: '请检查客户是否已经看到', details: { customerText: (turn.inboundTexts.at(-1)||'新客户进线'), text: textResult, card: cardResult } });
         } else if (sendUncertain) {
           await notifyBlocked({ kind: 'send_failed', accountId: scope.accountId, conversationId: scope.conversationId,
             customer: scope.nickname || row.uid, need: (turn.inboundTexts.at(-1)||'新客户进线'), contact: '暂未取得',
@@ -398,7 +476,10 @@ export function createOrchestrator(deps) {
     const sidebar = await deps.readSidebar({fullScan:true});const window=replyWindow();if(!window.allowed){state.baselineReady=true;state.lastWindowAllowed=false;state.sourceRechecks.clear();setBaseline(sidebar.rows||[]);return {processed:0,results:[],takeover:{processed:0,failed:[]},failed:[],successfulRead:true,reply_window:window};}state.lastWindowAllowed=true;
     const heldStates=new Set([ConversationState.NEEDS_HUMAN,ConversationState.SEND_BLOCKED,ConversationState.CONTACT_OBTAINED,ConversationState.STOPPED]);
     const rows = (sidebar.rows || []).filter(row => rowReplyEligible(row) && (row.needsReply === true || (processToday&&row.leadSignal!==true&&isTodaySidebarTime(row.time,clock()))))
-      .filter(row => !heldStates.has(deps.store.getConversation(deps.accountId,row.uid)?.state))
+      .filter(row => {
+        const current = deps.store.getConversation(deps.accountId,row.uid)?.state;
+        return !heldStates.has(current) || (current === ConversationState.CONTACT_OBTAINED && row.needsReply === true);
+      })
       .slice(0, Math.max(0, maxRows));
     const results = [], failuresByUid = new Map(), overdueUids=new Set();
     const recordFailure=(row,error,phase)=>{

@@ -16,8 +16,7 @@ test('price question sends a direct WeCom invitation', () => {
   const intent = classifyIntent({ customerText: '美国仓报价多少？', facts });
   assert.equal(intent.kind, 'price');
   const reply = composeReply({ customerText: '美国仓报价多少？', facts, conversationId: 'c1' });
-  assert.match(reply.text, /加我企微/);
-  assert.match(reply.text, /客服小姐姐/);
+  assert.match(reply.text, /美国仓.*企微.*报价/);
   assert.doesNotMatch(reply.text, /确认|核实|帮你问/);
   assert.equal(reply.offerCard, true);
   assert.equal(reply.needsHuman, false);
@@ -41,9 +40,41 @@ test('direct contact request sends a direct WeCom invitation', () => {
   const intent = classifyIntent({ customerText: '联系我们', facts });
   assert.equal(intent.kind, 'contact');
   const reply = composeReply({ customerText: '联系我们', facts, conversationId: 'contact-request' });
-  assert.match(reply.text, /加我企微/);
+  assert.match(reply.text, /企微.*名片|名片.*企微/);
   assert.doesNotMatch(reply.text, /确认|核实/);
   assert.equal(reply.offerCard, true);
+});
+
+test('only a confirmed card gets a reference to the previously sent card', () => {
+  const args = { customerText: '联系我们', facts, conversationId: 'contact-with-card' };
+  const sent = composeReply({ ...args, wecomCardState: 'sent' });
+  assert.match(sent.text, /刚才的企微名片/);
+  assert.equal(sent.offerCard, false);
+  const unconfirmed = composeReply({ ...args, wecomCardState: 'unconfirmed' });
+  assert.doesNotMatch(unconfirmed.text, /刚才|下面|已发|点开/);
+  assert.equal(unconfirmed.offerCard, false);
+});
+
+test('after adding, only a new request gets a short response without an invitation', () => {
+  const args = { facts, conversationId: 'after-added', wecomAdded: true };
+  const quote = composeReply({ ...args, customerText: '我加过了，报价' });
+  assert.match(quote.text, /已加的企微.*报价/);
+  assert.equal(quote.offerCard, false);
+  for (const customerText of ['已经加了微信，谢谢', '报价收到了', '我主要做一件代发', '美国仓一件代发我搞定了']) {
+    assert.equal(composeReply({ ...args, customerText }).text, '', customerText);
+  }
+  const refusal = composeReply({ ...args, customerText: '我暂时不需要企微，请别再联系我' });
+  assert.equal(refusal.text, '');
+  assert.equal(refusal.nextState, 'stopped');
+  assert.equal(composeReply({ ...args, customerText: '不用加微信，谢谢，不需要了' }).nextState, 'stopped');
+  assert.equal(composeReply({ ...args, customerText: '请不要联系我，我只问了一个报价' }).nextState, 'stopped');
+  assert.equal(composeReply({ ...args, wecomAdded: false, customerText: '不用了，谢谢，也不用加微信' }).offerCard, false);
+  const clarification = composeReply({ ...args, customerText: '我不是问美国仓，我想问墨西哥仓的价格' });
+  assert.doesNotMatch(clarification.text, /美国仓/);
+  const disconnected = composeReply({ ...args, customerText: '我后来删了，墨西哥仓怎么报价？' });
+  assert.match(disconnected.text, /这里.*墨西哥仓报价/);
+  assert.doesNotMatch(disconnected.text, /企微/);
+  assert.equal(disconnected.offerCard, false);
 });
 
 test('a customer chasing an unanswered support message gets an acknowledgment without another card', () => {
@@ -56,12 +87,12 @@ test('a customer chasing an unanswered support message gets an acknowledgment wi
   }
 });
 
-test('recognized service demand sends a direct WeCom invitation', () => {
-  const intent = classifyIntent({ customerText: '转运', facts });
+test('recognized service demand answers briefly and offers the WeCom card', () => {
+  const customerText = '美国仓能做一件代发吗？';
+  const intent = classifyIntent({ customerText, facts });
   assert.equal(intent.kind, 'service');
-  const reply = composeReply({ customerText: '转运', facts, conversationId: 'transfer' });
-  assert.match(reply.text, /加我企微/);
-  assert.match(reply.text, /客服小姐姐/);
+  const reply = composeReply({ customerText, facts, conversationId: 'fulfillment' });
+  assert.match(reply.text, /美国仓支持一件代发[。！].*企微/);
   assert.doesNotMatch(reply.text, /确认|核实|帮你问/);
   assert.equal(reply.offerCard, true);
 });
@@ -128,7 +159,7 @@ test('unapproved or malformed facts cannot power live replies', () => {
 test('unknown request sends a direct card instead of asking for confirmation',()=>{
   const reply=composeReply({customerText:'你们能帮我处理墨西哥税务吗',facts,conversationId:'c6'});
   assert.equal(reply.needsHuman,false);assert.equal(reply.nextState,'waiting_contact');
-  assert.match(reply.text,/加我企微/);assert.doesNotMatch(reply.text,/确认|核实|帮你问/);assert.equal(reply.offerCard,true);
+  assert.match(reply.text,/企微/);assert.doesNotMatch(reply.text,/确认|核实|帮你问|能帮您处理/);assert.equal(reply.offerCard,true);
 });
 
 test('later turn avoids repeating earlier reply',()=>{
@@ -136,10 +167,10 @@ test('later turn avoids repeating earlier reply',()=>{
   const second=composeReply({customerText:'你好',facts,conversationId:'same',avoidTexts:[first.text]});
   assert.notEqual(second.text,first.text);assert.equal((second.text.match(/[？?]/g)||[]).length<=1,true);
 });
-test('rejecting only wecom falls back to phone instead of stopping',()=>{
+test('declining only WeCom keeps the conversation open without sending a card',()=>{
   for(const text of ['企微不用了，直接电话联系我','不用了发卡片，直接报美国仓价格']){
     const reply=composeReply({customerText:text,facts,conversationId:'fallback'});
-    assert.notEqual(reply.nextState,'stopped');assert.notEqual(reply.text,'');
+    assert.notEqual(reply.nextState,'stopped');assert.notEqual(reply.text,'');assert.equal(reply.offerCard,false);
   }
 });
 test('approved regions control every reply without hard-coded extras',()=>{

@@ -29,6 +29,116 @@ test('lead badge still reveals and pushes the full contact',async()=>{
   try{const o=createOrchestrator({...f.orchestrator.deps,revealMaskedContacts:async()=>[contact],readContacts:async()=>[]});const result=await o.processRow({uid:u1,nickname:'甲',needsReply:false,leadSignal:true});assert.equal(result.state,'contact_obtained');assert.equal(f.state.cards[0].contact,'手机号 17300006725');assert.deepEqual(f.state.cards[0].details.contacts.map(item=>item.kind),['phone']);}finally{f.store.close();fs.rmSync(f.dir,{recursive:true,force:true});}
 });
 test('native wecom-added or submitted lead stops all sends and uses plain labels',async()=>{const f=fixture();const contacts=[{accountId,conversationId:u1,kind:'wecom_added',value:'已添加企微',source:'profile',verified:true},{accountId,conversationId:u1,kind:'lead_submitted',value:'已提交留资卡',source:'profile',verified:true}];const o=createOrchestrator({...f.orchestrator.deps,readContacts:async()=>contacts,facts,composeReply:a=>composeReply({...a,facts})});try{const result=await o.processRow({uid:u1,needsReply:true});assert.equal(result.state,'contact_obtained');assert.equal(f.state.calls.length,0);assert.match(f.state.cards[0].contact,/已添加企微/);assert.match(f.state.cards[0].contact,/已提交留资卡/);assert.doesNotMatch(f.state.cards[0].contact,/微信号/);}finally{f.store.close();fs.rmSync(f.dir,{recursive:true,force:true});}});
+test('a new quote question after WeCom handoff receives one text and no card through the poller', async () => {
+  const row = { uid: u1, needsReply: false, leadSignal: true, preview: '你好' };
+  const f = fixture({ rows: [row], sourceTimeMs: 1600 });
+  const native = (id, text, platformTimeMs, direction = 'left') => ({
+    nativeId: 'jarvis-msg-' + u1 + '.' + accountId + '.' + id,
+    direction, type: 'TEXT', text, platformTimeMs, isCustomerText: direction === 'left',
+  });
+  const scope = { ...f.scopeFor(u1), messages: [native('earlier', '联系我们', 1000), native('seller', '请点企微名片', 1300, 'right')] };
+  let now = 1400;
+  const o = createOrchestrator({ ...f.orchestrator.deps, selectConversation: async () => scope, now: () => now,
+    revealMaskedContacts: async () => [{ accountId, conversationId: u1, kind: 'wecom_added', value: '已添加企微', source: 'profile', verified: true }],
+  });
+  try {
+    await o.pollOnce();
+    assert.equal(f.state.calls.filter(call => call === 'text-send').length, 0);
+    assert.equal(f.store.getConversation(accountId, u1).state, 'contact_obtained');
+    now = 2400;
+    Object.assign(row, { needsReply: true, preview: '报价' });
+    // The sidebar updates before the native conversation has hydrated the new text.
+    await o.pollOnce();
+    assert.equal(f.state.calls.filter(call => call === 'text-send').length, 0);
+    scope.messages.push(native('new', '报价', 1600));
+    now += 250;
+    const result = await o.pollOnce();
+    assert.equal(result.result?.text?.state, 'sent', JSON.stringify(result));
+    assert.match(result.result.reply.text, /已加的企微.*报价/);
+    assert.doesNotMatch(result.result.reply.text, /点.{0,8}名片|加一下|加我/);
+    await o.pollOnce();
+    assert.equal(f.state.calls.filter(call => call === 'text-send').length, 1);
+    assert.equal(f.state.calls.filter(call => call === 'card-send').length, 0);
+    assert.equal(f.store.getConversation(accountId, u1).state, 'contact_obtained');
+  } finally {
+    f.store.close();
+    fs.rmSync(f.dir, { recursive: true, force: true });
+  }
+});
+
+test('startup does not reply to questions before the verified handoff', async () => {
+  const rows = [{ uid: u1, needsReply: true, leadSignal: true, preview: '报价' }];
+  const f = fixture({ rows });
+  const scope = { ...f.scopeFor(u1), messages: [{
+    nativeId: 'jarvis-msg-' + u1 + '.' + accountId + '.old-quote', direction: 'left', type: 'TEXT',
+    text: '报价', platformTimeMs: 1000, isCustomerText: true,
+  }] };
+  const contact = { accountId, conversationId: u1, kind: 'wecom_added', value: '已添加企微', source: 'profile', verified: true, observedAtMs: 1400 };
+  f.store.upsertContact(contact);
+  f.store.setConversationState(accountId, u1, 'contact_obtained');
+  const o = createOrchestrator({ ...f.orchestrator.deps, selectConversation: async () => scope,
+    now: () => 1600, revealMaskedContacts: async () => [contact],
+  });
+  try {
+    await o.sweepVisibleOverdue();
+    assert.deepEqual(f.state.calls, []);
+    assert.equal(f.store.listTurns(accountId, u1).length, 0);
+  } finally {
+    f.store.close();
+    fs.rmSync(f.dir, { recursive: true, force: true });
+  }
+});
+
+test('the WeCom follow-up waits when the sidebar already shows a newer merchant reply', async () => {
+  const at = Date.parse('2026-12-07T18:01:00+08:00');
+  let now = at;
+  const row = { uid: u1, needsReply: false, time: '18:01:00', preview: '旧消息' };
+  const f = fixture({ rows: [row], sourceTimeMs: at + 1000 });
+  f.store.upsertContact({ accountId, conversationId: u1, kind: 'wecom_added', value: '已添加企微', source: 'profile', verified: true, observedAtMs: at - 1000 });
+  f.store.setConversationState(accountId, u1, 'contact_obtained');
+  let messages = [];
+  const o = createOrchestrator({ ...f.orchestrator.deps, now: () => now,
+    replySchedule: createReplySchedule({ now: () => now }), selectConversation: async () => ({ ...f.scopeFor(u1), messages }),
+  });
+  try {
+    await o.pollOnce();
+    now = at + 5000;
+    Object.assign(row, { time: '18:01:04', preview: '销售已回复报价' });
+    messages = [{ ...f.scopeFor(u1).messages[0], text: '报价' }];
+    await o.pollOnce();
+    messages.push({ nativeId: 'merchant', direction: 'right', type: 'TEXT', text: '销售已回复报价', platformTimeMs: at + 4000 });
+    now += 1000;
+    await o.processRow(row);
+    assert.deepEqual(f.state.calls, []);
+  } finally {
+    f.store.close();
+    fs.rmSync(f.dir, { recursive: true, force: true });
+  }
+});
+
+test('a delayed same-turn customer message predating an unknown submission cannot trigger another text', async () => {
+  const f = fixture({ sourceTimeMs: 1600 });
+  let now = 1400;
+  f.store.upsertContact({ accountId, conversationId: u1, kind: 'wecom_added', value: '已添加企微', source: 'profile', verified: true, observedAtMs: now });
+  f.store.setConversationState(accountId, u1, 'contact_obtained');
+  const scope = { ...f.scopeFor(u1), messages: [{ ...f.scopeFor(u1).messages[0], text: '报价' }] };
+  const o = createOrchestrator({ ...f.orchestrator.deps, now: () => now, selectConversation: async () => scope });
+  f.state.receiptFor = () => ({ serverStatus: 'pending', observedAtMs: 2500 });
+  try {
+    now = 2400;
+    const first = await o.processRow({ uid: u1, needsReply: true });
+    assert.equal(first.text.state, 'uncertain');
+    scope.messages.push({ ...scope.messages[0], nativeId: 'late-quote', platformTimeMs: 1850 });
+    now = 3000;
+    await o.processRow({ uid: u1, needsReply: true });
+    assert.equal(f.state.calls.filter(call => call === 'text-send').length, 1);
+    assert.equal(f.state.calls.filter(call => call === 'card-send').length, 0);
+    assert.equal(f.store.listIntents(first.turn.turnId)[0].state, 'uncertain');
+  } finally {
+    f.store.close();
+    fs.rmSync(f.dir, { recursive: true, force: true });
+  }
+});
 test('unverified contact candidate alerts operator but does not stop reception',async()=>{const f=fixture();const candidate={accountId,conversationId:u1,kind:'wechat_candidate',value:'SKU_ABC123',source:'customer_message',verified:false};const o=createOrchestrator({...f.orchestrator.deps,readContacts:async()=>[candidate],facts,composeReply:a=>composeReply({...a,facts})});try{const result=await o.processRow({uid:u1,needsReply:true});assert.notEqual(result.state,'contact_obtained');assert.equal(f.store.getConversation(accountId,u1).state,'waiting_contact');assert.equal(f.state.calls.filter(x=>x==='text-send').length,1);assert.equal(f.state.cards[0].kind,'needs_operator');assert.match(f.state.cards[0].contact,/SKU_ABC123/);assert.doesNotMatch(f.state.cards.map(card=>card.kind).join(','),/ready_to_follow/);}finally{f.store.close();fs.rmSync(f.dir,{recursive:true,force:true});}});
 test('native 留资客 sidebar status stops acquisition without another contact scan',async()=>{const f=fixture();const o=createOrchestrator({...f.orchestrator.deps,readContacts:async()=>{throw new Error('should_not_scan')},revealMaskedContacts:async()=>{throw new Error('should_not_reveal')},facts,composeReply:a=>composeReply({...a,facts})});try{const result=await o.processRow({uid:u1,needsReply:true,leadSignal:true,statusTags:['留资客']});assert.equal(result.state,'contact_obtained');assert.equal(f.state.calls.length,0);assert.match(f.state.cards[0].contact,/已提交留资卡/);}finally{f.store.close();fs.rmSync(f.dir,{recursive:true,force:true});}});
 test('takeover happens before contact lookup or reply composition',async()=>{const f=fixture();f.browser.state.manual=false;const contact={accountId,conversationId:u1,kind:'phone',value:'17300006725',source:'profile',verified:true};const o=createOrchestrator({...f.orchestrator.deps,readContacts:async()=>{f.state.calls.push('read-contact');return [contact]},revealMaskedContacts:async()=>{f.state.calls.push('reveal-contact');return []},facts,composeReply:a=>{f.state.calls.push('compose');return composeReply({...a,facts})}});try{const result=await o.processRow({uid:u1,needsReply:true});assert.equal(result.state,'contact_obtained');assert.equal(f.state.calls[0],'takeover');assert.equal(f.state.calls.includes('compose'),false);}finally{f.store.close();fs.rmSync(f.dir,{recursive:true,force:true});}});
