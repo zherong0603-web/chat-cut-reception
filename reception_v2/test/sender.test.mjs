@@ -49,13 +49,13 @@ for (const [kind, content, problem] of [
   const pairCard = f.store.createIntent({turnId:f.turn.turnId, kind:'card', payload:{cardTitle:card.title}});
   const result = await f.sender.sendTextAndCard(text.intentId, pairCard.intentId, f.scope, 1000, {deferReceipt:true});
   assert.equal(result.state, 'send_blocked');
-  assert.equal(result.reason, 'card_preflight_failed');
+  assert.equal(result.reason, kind === 'wecom' ? 'card_preflight_failed' : 'private_contact_blocked');
   assert.equal(result.settlement, undefined);
   assert.deepEqual(f.browser.calls.filter(call => call !== 'prepare-card'), []);
   for (const entry of [text, pairCard]) {
     const intent = f.store.getIntent(entry.intentId);
     assert.equal(intent.state, 'failed');
-    assert.equal(intent.payload.reason, 'card_preflight_failed');
+    assert.equal(intent.payload.reason, kind === 'wecom' ? 'card_preflight_failed' : 'private_contact_blocked');
     assert.equal(intent.submittedAtMs, null);
   }
 });
@@ -456,4 +456,38 @@ test('deferred verification can use a late strict receipt from the cache without
     f.store.close();
     fs.rmSync(f.dir,{recursive:true,force:true});
   }
+});
+
+test('outbound text rejects personal identifiers and solicitation before touching the page',async t=>{
+  for(const content of ['方便的话留个微信或电话','加我的微信号','留个方便联系的方式','可以留个联系方式吗','VX:example_id','1'+'38 0000 0000','留一下手机号','请填个微信','我的微信是example123','留一下你的☎️','方便留个V吗','加我微：example_42','我的V是abcdef']){
+    const f=fixture();
+    t.after(()=>{ f.store.close(); fs.rmSync(f.dir,{recursive:true,force:true}); });
+    const intent=f.store.createIntent({turnId:f.turn.turnId,kind:'text',content});
+    const result=await f.sender.sendText(intent.intentId,f.scope,1000);
+    assert.equal(result.state,'send_blocked');
+    assert.equal(f.store.getIntent(intent.intentId).submittedAtMs,null);
+    assert.deepEqual(f.browser.calls,[]);
+  }
+});
+
+test('legacy cards are blocked even alone, and unsafe copy blocks the full enterprise pair',async t=>{
+  for(const card of [{kind:'lead',title:'报价单'},{kind:'personal',title:'个人名片'},DEFAULT_CARD]){
+    const f=fixture({senderOptions:{card,accountId}});
+    t.after(()=>{f.store.close();fs.rmSync(f.dir,{recursive:true,force:true});});
+    const make=(kind,props)=>f.store.createIntent({turnId:f.turn.turnId,kind,...props}).intentId;
+    const id=make('card',{payload:{cardTitle:card.title}});
+    const result=card.kind ? await f.sender.sendWeComCard(id,f.scope,1000)
+      : await f.sender.sendTextAndCard(make('text',{content:'留个微信吧'}),id,f.scope,1000);
+    assert.equal(result.state,'send_blocked');
+    assert.equal(f.store.getIntent(id).submittedAtMs,null);
+    assert.deepEqual(f.browser.calls,[]);
+  }
+});
+
+test('ordinary business terms containing mobile phones can be sent',async t=>{
+  const f=fixture();
+  t.after(()=>{f.store.close();fs.rmSync(f.dir,{recursive:true,force:true});});
+  f.browser.state.manual=true;
+  const intent=f.store.createIntent({turnId:f.turn.turnId,kind:'text',content:'您是想了解手机配件仓储吗？'});
+  assert.equal((await f.sender.sendText(intent.intentId,f.scope,1000)).state,'sent');
 });

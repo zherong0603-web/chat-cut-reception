@@ -24,10 +24,21 @@ function isPlatformBlock(error) {
   return error?.code === 'platform_blocked' || /platform_blocked|发送受限|无法发送/.test(String(error?.message || ''));
 }
 
+// Check the saved outbound payload too, including older templates and fallback sends.
+function containsPrivateContact(content) {
+  const text = String(content ?? '').normalize('NFKC').replace(/[\s\p{Cf}.-]/gu,'');
+  return /[☎📞📱]|电话(?!机配件)|手机(?!配件|壳|支架|膜|零件)|座机|号码|微信号|微信账号|联系方式|联系的方式|(?<!企业)微信|个微|私人微信|wechat|vx|wx|(?:留|填|发|加|给|我的).{0,6}(?:(?<!企)微(?!信|仓)|v(?![a-z]))|\d{7,}|(?:留|填|发|告诉|提供).{0,8}(?:联系方法|联系信息|联络方式|微号)/iu.test(text);
+}
+
 export function createSender({ store, browser, accountId = null, card = DEFAULT_CARD, now = Date.now, replySchedule = null }) {
   if (!store || !browser) throw new TypeError('store_and_browser_required');
   // Only older, unbound WeCom adapters implement a single sendCard step.
   const legacyWeCom = accountId === null && (!card?.kind || card.kind === 'wecom');
+
+  const allowedCard = Boolean(card?.title && (card.kind == null || card.kind === 'wecom'));
+  function blockContact(intentId) {
+    return {state:'send_blocked',intent:store.markFailed(intentId,'private_contact_blocked')};
+  }
 
   function assertIntentScope(intent, scope) {
     if (!intent.accountId || !intent.conversationId || intent.accountId !== scope.accountId || intent.conversationId !== scope.conversationId) {
@@ -165,6 +176,7 @@ export function createSender({ store, browser, accountId = null, card = DEFAULT_
     const intent = store.getIntent(intentId);
     if (!['text', 'contact_fallback'].includes(intent.kind) || intent.state !== OutboxState.PREPARED) throw new Error('intent_not_prepared');
     assertIntentScope(intent, scope);
+    if (containsPrivateContact(intent.content)) return blockContact(intentId);
     try{assertReplyWindow(sourcePlatformTimeMs);}catch(error){if(isOutsideReplyWindow(error))return {state:'outside_reply_hours',intent:store.markFailed(intentId,outsideFailureReason(error))};throw error;}
     await assertSafeMode(scope);
     try{assertReplyWindow(sourcePlatformTimeMs);}catch(error){if(isOutsideReplyWindow(error))return {state:'outside_reply_hours',intent:store.markFailed(intentId,outsideFailureReason(error))};throw error;}
@@ -197,6 +209,7 @@ export function createSender({ store, browser, accountId = null, card = DEFAULT_
     const intent = store.getIntent(intentId);
     if (intent.kind !== 'card' || intent.state !== OutboxState.PREPARED) throw new Error('intent_not_prepared');
     assertIntentScope(intent, scope);
+    if (!allowedCard) return blockContact(intentId);
     try{assertReplyWindow(sourcePlatformTimeMs);}catch(error){if(isOutsideReplyWindow(error))return {state:'outside_reply_hours',intent:store.markFailed(intentId,outsideFailureReason(error))};throw error;}
     await assertSafeMode(scope);
     try{assertReplyWindow(sourcePlatformTimeMs);}catch(error){if(isOutsideReplyWindow(error))return {state:'outside_reply_hours',intent:store.markFailed(intentId,outsideFailureReason(error))};throw error;}
@@ -223,6 +236,7 @@ export function createSender({ store, browser, accountId = null, card = DEFAULT_
     assertIntentScope(textIntent, scope);
     assertIntentScope(cardIntent, scope);
     if (!textIntent.turnId || textIntent.turnId !== cardIntent.turnId) throw new Error('intent_turn_mismatch');
+    if (!allowedCard || containsPrivateContact(textIntent.content)) return blockUnsubmittedPair('private_contact_blocked');
     try{assertReplyWindow(sourcePlatformTimeMs);}catch(error){if(isOutsideReplyWindow(error)){store.markFailed(textIntentId,outsideFailureReason(error));store.markFailed(cardIntentId,outsideFailureReason(error));return {state:'outside_reply_hours',text:{state:'failed',intent:store.getIntent(textIntentId)},card:{state:'failed',intent:store.getIntent(cardIntentId)},withinTwoSeconds:false,withinThreeSeconds:false};}throw error;}
     await assertSafeMode(scope);
     try{assertReplyWindow(sourcePlatformTimeMs);}catch(error){if(isOutsideReplyWindow(error)){store.markFailed(textIntentId,outsideFailureReason(error));store.markFailed(cardIntentId,outsideFailureReason(error));return {state:'outside_reply_hours',text:{state:'failed',intent:store.getIntent(textIntentId)},card:{state:'failed',intent:store.getIntent(cardIntentId)},withinTwoSeconds:false,withinThreeSeconds:false};}throw error;}

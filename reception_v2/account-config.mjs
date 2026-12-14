@@ -128,6 +128,28 @@ function requirePrivatePath(filename, kind) {
   if (!correctType || fs.realpathSync(filename) !== filename) throw new Error('isolated_' + kind + '_required');
 }
 
+// Secondary slots need an independent, account-local record from the native card list
+// and account popover. A title alone is insufficient to switch channels.
+function assertEnterpriseIdentity(slot, account) {
+  const {runtimeDir, accountId, accountName, card} = account;
+  const file = path.join(runtimeDir,'wecom-identity.json');
+  let proof;
+  try {
+    requirePrivatePath(file,'file');
+    proof = JSON.parse(fs.readFileSync(file,'utf8'));
+  } catch { throw new Error('wecom_identity_required'); }
+  const name = slot === slots[1] ? '运去哪YQN海外仓' : slot.name;
+  if (!proof || proof.accountId !== accountId || proof.verifiedOwner !== accountId ||
+      proof.accountName !== accountName || proof.buttonVerified !== true ||
+      proof.cardType !== 'ad_wecom_consultation' || !Number.isSafeInteger(proof.id) || proof.id <= 0 ||
+      String(proof.id) !== card.id || proof.csaAccountNo !== card.csaAccountNo || !/^[1-9]\d*$/.test(card.csaAccountNo) ||
+      proof.title !== card.title || proof.nativeTitle !== card.title || card.title !== '企微_' + name ||
+      proof.name !== card.visibleName || card.visibleName !== name ||
+      proof.corpName !== card.corpName || card.corpName !== DEFAULT_CARD.corpName) {
+    throw new Error('wecom_identity_mismatch');
+  }
+}
+
 // Check before acquiring a lock, opening the database or starting/reconnecting a browser.
 // Unrelated installations can still use their own names and directories.
 export function assertAccountIsolation(account, {cwd = process.cwd(), serviceName = process.env.XPC_SERVICE_NAME} = {}) {
@@ -141,15 +163,17 @@ export function assertAccountIsolation(account, {cwd = process.cwd(), serviceNam
       throw new Error('account_slot_mismatch');
     }
   }
+  const enterprise = Boolean(slot && slot !== slots[0] && card && !card.kind && !personalCard);
   if ((slot === slots[0]) !== (accountId === DEFAULT_ACCOUNT_ID) ||
       (slot && slot.name !== accountName) ||
       (slot === slots[0] && (personalCard || Object.entries(DEFAULT_CARD).some(([key,value]) => card?.[key] !== value))) ||
-      (slot === slots[1] && (card?.kind !== 'lead' || personalCard?.kind !== 'personal')) ||
-      (slot === slots[2] && (card || personalCard)) ||
+      (slot === slots[1] && !enterprise && (card?.kind !== 'lead' || personalCard?.kind !== 'personal')) ||
+      (slot === slots[2] && !enterprise && (card || personalCard)) ||
       (slot && slot !== slots[0] && configPath !== path.join(runtimeDir, 'account.local.json'))) {
     throw new Error('account_slot_mismatch');
   }
   requirePrivatePath(runtimeDir, 'runtime');
+  if (enterprise) assertEnterpriseIdentity(slot, account);
   const profile = path.join(runtimeDir, 'isolated-browser-profile');
   requirePrivatePath(profile, 'profile');
   requirePrivatePath(path.join(profile, 'Default'), 'profile');
@@ -178,11 +202,18 @@ export function assertAccountIsolation(account, {cwd = process.cwd(), serviceNam
   for (const other of slots.slice(1)) {
     if (other === slot) continue;
     const sibling = path.join(root, other.dir, 'account.local.json');
-    let siblingId;
+    let siblingId, siblingConfig;
     try {
       requirePrivatePath(sibling, 'file');
-      siblingId = validateAccountId(JSON.parse(fs.readFileSync(sibling, 'utf8')).accountId);
+      siblingConfig = JSON.parse(fs.readFileSync(sibling, 'utf8'));
+      siblingId = validateAccountId(siblingConfig.accountId);
     } catch { continue; } // An unconfigured or broken sibling cannot disable this account.
     if (siblingId === accountId) throw new Error('duplicate_account');
+    const otherPrimary = siblingConfig.card ?? (siblingConfig.cardTitle ? siblingConfig : null);
+    if (enterprise && [otherPrimary, siblingConfig.personalCard].some(otherCard => otherCard &&
+        (String(otherCard.id ?? otherCard.cardId).trim().replace(/^0+/,'') === card.id ||
+         String(otherCard.csaAccountNo ?? otherCard.cardCsaAccountNo).trim().replace(/^0+/,'') === card.csaAccountNo))) {
+      throw new Error('duplicate_wecom_identity');
+    }
   }
 }

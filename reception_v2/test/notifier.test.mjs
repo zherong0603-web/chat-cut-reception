@@ -37,7 +37,7 @@ test('secondary account queue keeps lead and personal card labels separate acros
     const queue = createNotifierStore(dir, {db:store.db, accountName:'测试副号', card, personalCard});
     const notice = await queue.enqueue({...scope, kind:'ready_to_follow', customer:'测试客户'});
     assert.equal(notice.accountName, '测试副号');
-    assert.match(renderCardText(notice), /测试副号/);
+    assert.match(renderCardText(notice), /小红书账号：测试副号\n客户：测试客户\n/);
     assert.match(notice.timeline.sentMessages, /平台已确认：报价留资卡/);
     assert.match(notice.timeline.sentMessages, /尚不能确认发出：微信名片/);
     assert.doesNotMatch(notice.timeline.sentMessages, /企业微信/);

@@ -3,13 +3,15 @@ import { ConversationState } from './domain.mjs';
 
 const regionWords = ['美国', '墨西哥', '日本', '英国', '德国', '法国', '加拿大', '澳大利亚', '欧洲'];
 const refusalPattern = /(?:不用了|不需要(?:了)?|没(?:有)?需求|不感兴趣|不要再联系|别再联系|别发消息|别烦我|停止联系)/;
-const declinesWeCom = /(?:企微|微信|卡片).{0,12}(?:不用|不需要|不想)|(?:不用|不需要|不想|不加|不发|别发).{0,12}(?:企微|微信|卡片)/;
+const declinesWeCom = /(?:企微|微信|卡片|名片).{0,12}(?:不用|不需要|不想|不方便|不要|别加|别发)|(?:不用|不要|不需要|不想|不方便|不加|不发|别加|别发).{0,12}(?:企微|微信|卡片|名片)/;
 const wecomNotConnected = /加错|(?:后来|已经|已)\s*删(?:了|掉)|没(?:有)?\s*(?:加|添加)\s*(?:上|成功|到|企微|微信|企业微信)/;
 const identityPattern = /(?:你是|这是|是不是).{0,8}(?:机器人|真人|人工|AI)|(?:机器人|真人|人工|AI).{0,8}(?:吗|么|？|\?)/i;
 const pricePattern = /(?:报(?:个|一下)?价|价格|价目表|费用|多少钱|收费|运费|价钱)/;
 const contactPattern = /(?:电话|手机号|微信|vx|wechat|联系方式|联系我们|联系我|怎么联系)/i;
 const capabilityPattern = /(?:能不能|支持|可以|有.{0,6}仓|做不做|承接)/;
-const contactAddedPattern = /^(?:我\s*)?(?:(?:已经|已|刚)\s*(?:加上|加过|加了|加|添加)|加过|加上了|加了|添加了)\s*(?:企微|企业微信|微信)?\s*了?$/;
+const contactAddedPattern = /^(?:我(?:已(?:经)?|刚)?(?:加你们?了|加了你们?)|(?:我\s*)?(?:(?:已经|已|刚)\s*(?:加上|加过|加了|加|添加)|加过|加上了|加了|添加了)\s*(?:企微|企业微信|微信)?\s*了?)$/;
+const addedPrefix = /^(?:(?:你们?的?)?(?:企微|企业微信|微信)我?(?:已(?:经)?|刚)?(?:添加|加上|加过|加了)了?|我?(?:已经|已|刚)?(?:加过|添加了?|加上了?|加了|加)你们?(?:的)?(?:企微|企业微信|微信)了?|我?(?:已经|已|刚)(?:加过|添加|加上|加)(?:企微|企业微信|微信)了?)(?=$|怎么|如何|报价|还有|请问|想问|想了解|能否|麻烦|可以|发个)/;
+const addedClause = part => contactAddedPattern.test(part) || addedPrefix.test(part);
 const contactClauses = text => String(text || '').split(/[\n，。！；,.!;]/).map(part => part.trim()).filter(Boolean);
 const supportWaitingPattern = /(?:客服|企微|企业微信|你们).{0,8}(?:还没|没有|没|未|不).{0,4}(?:回复|回我)|^(?:(?:你们?|客服)(?:都|还)?)?(?:还)?没(?:有)?上班(?:吗|么)?(?:还)?[吗么？?。！!\s]*$/;
 
@@ -58,7 +60,7 @@ export function isIdentityQuestion(text) { return identityPattern.test(String(te
 export function isContactAdded(text) {
   const value = String(text || '');
   if (wecomNotConnected.test(value)) return false;
-  return contactClauses(value).some(part => contactAddedPattern.test(part));
+  return contactClauses(value).some(addedClause);
 }
 
 export function classifyIntent({ customerText, facts, history = [], nickname = '' }) {
@@ -100,14 +102,17 @@ function approvedServiceInText(text, facts) {
 }
 
 function requestAfterAdding(text) {
-  return contactClauses(text).filter(part => !contactAddedPattern.test(part)).join('，');
+  return contactClauses(text).map(part => contactAddedPattern.test(part) ? '' : part.replace(addedPrefix, '')).filter(Boolean).join('，');
 }
 
 export function composeReply({ customerText, facts, conversationId, avoidTexts = [], history = [], nickname = '', wecomAdded = false, wecomCardState = 'available',
   channel = 'wecom', contactKnown = false, sidebarLeadOnly = false }) {
   validateFacts(facts);
   const original = String(customerText || '').trim();
-  const text = wecomAdded ? requestAfterAdding(original) : original;
+  const alreadyMentioned = isContactAdded(original);
+  const remaining = alreadyMentioned ? requestAfterAdding(original) : original;
+  if (alreadyMentioned && remaining) wecomAdded = true;
+  const text = wecomAdded ? remaining : original;
   const intent = classifyIntent({ customerText: text, facts, history, nickname });
   if (intent.kind === 'refusal') return { text: '', nextState: ConversationState.STOPPED, needsHuman: false, offerCard: false, intent };
   if (intent.kind === 'contact_added') return { text: '收到啦，有新问题也可以直接在这里问。',
@@ -134,7 +139,7 @@ export function composeReply({ customerText, facts, conversationId, avoidTexts =
   };
 
   const unique=(value,alternate)=>{const avoided=new Set(avoidTexts.map(item=>String(item).normalize('NFC').replace(/\s+/g,' ').trim()));return avoided.has(value)?alternate:value;};
-  const offerCard = channel !== 'text' && !contactKnown && !sidebarLeadOnly && !wecomAdded && wecomCardState === 'available';
+  const offerCard = !declinesWeCom.test(original) && channel === 'wecom' && !contactKnown && !sidebarLeadOnly && !wecomAdded && wecomCardState === 'available';
   if (intent.kind === 'identity') return {
     text: unique('我是这边的智能接待，先帮您了解需求，复杂情况会交给同事继续跟您确认。','我是这边的智能接待，有复杂问题会转给同事继续跟进。'),
     nextState: ConversationState.CHATTING, needsHuman: false, offerCard, intent,
@@ -165,7 +170,8 @@ export function composeReply({ customerText, facts, conversationId, avoidTexts =
       /[？?]|什么|如何|怎么|哪里|在哪|多久|几天|多少|能不能|是否|[吗么](?:$|[，。])/.test(original);
     const asksForHelp = /想(?:了解|咨询|问|做)|需要|请问|请发|求(?:个|份)?报价|报个价|发一下/.test(text);
     const terseRequest = /^(?:(?:美国仓|墨西哥仓|海外仓)?(?:报价|价格|价目表|运费|一件代发|头程|仓储)|联系我们|联系我|联系方式)$/.test(text);
-    const needsAnswer = question || asksForHelp || terseRequest;
+    const quoteRequest = intent.kind === 'price' && !/(?:收到|明白|不用|已知|搞定|了解了|不用报|报过了|谢谢)/.test(text);
+    const needsAnswer = question || asksForHelp || terseRequest || quoteRequest;
     return {
       text: !needsAnswer ? '' : topic
         ? unique(`可以呀，您在已加的企微里发一句「${topic}」，方便顾问接着跟您聊。`, `您可以在企微里直接提「${topic}」，顾问会接着和您对接。`)
@@ -192,25 +198,16 @@ export function composeReply({ customerText, facts, conversationId, avoidTexts =
   const opening = intent.kind === 'price' && region ? `${warehouse}的费用要看您需要哪项服务。` :
     knownService ? `${region ? warehouse : '我们'}支持${service}。` :
     region && !unknownRegion && /有.{0,6}仓|海外仓|也有仓/.test(text) && intent.kind !== 'price' ? `有的，我们也做${region}海外仓。` : '';
-  if (channel !== 'wecom') {
-    let invitation;
-    if (channel === 'text') {
-      invitation = unique('方便的话留个微信或电话，顾问可以接着跟您聊。','您也可以留下方便联系的方式，便于沟通具体需求。');
-    } else if (wecomCardState === 'unconfirmed') {
-      invitation = '您在这里说下具体需求就好。';
-    } else if (channel === 'personal') {
-      invitation = unique('点开微信名片就能复制微信号，加上就能直接聊啦。','可以通过微信名片联系顾问，具体需求直接发过去就好。');
-    } else {
-      invitation = unique('您可以在「免费获得精准报价单」里填一下微信号，方便顾问跟您聊报价。','点开报价单留个微信就行，方便沟通具体费用。');
-    }
-    return {text:opening+invitation,nextState:ConversationState.WAITING_CONTACT,needsHuman:false,offerCard,intent};
+  if (channel !== 'wecom' || !['available','sent'].includes(wecomCardState)) {
+    const answer = intent.kind === 'price'
+      ? unique(`${warehouse}报价要看具体服务，您想了解仓储费还是一件代发的费用？`,
+          `您可以在这里说下货品和大概件量，方便核算${warehouse}费用。`)
+      : unique(opening + '您可以直接在这里说下具体需求。', '在的，您主要想了解哪项海外仓服务？');
+    return {text:answer,nextState:ConversationState.CHATTING,needsHuman:false,offerCard:false,intent};
   }
   const invitation = wecomCardState === 'sent' ? [
     `您点刚才的企微名片就能联系到我们${topic ? `，跟顾问说想了解${topic}` : ''}。`,
     topic ? `刚才的企微名片可以直接联系顾问，发一句「${topic}」就行。` : '我在的，用前面那张企微名片就能联系到我们，没找到的话跟我说一声。',
-  ] : wecomCardState === 'unconfirmed' ? [
-    `您可以先在这里留言${topic ? `说一下${topic}的需求` : ''}，方便顾问接着看。`,
-    topic ? `您先在这里说一下${topic}，也可以留个方便联系的方式。` : '您可以先说下想了解的业务，方便的话也可以留个联系方式。',
   ] : [
     `看到企微名片可以点开加一下${topic ? `，跟顾问说想了解${topic}` : '，就能联系到我们'}。`,
     topic ? `您可以加一下企微，看到名片就能直接联系顾问聊「${topic}」。` : '可以呀，看到企微名片点开就行，想了解的业务直接发给顾问。',

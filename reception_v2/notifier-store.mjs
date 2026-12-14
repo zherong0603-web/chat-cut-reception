@@ -23,11 +23,25 @@ function atomicJson(file, value) {
 
 function bounded(value, length = 600) { return String(value ?? '').replace(/\s+/g, ' ').trim().slice(0, length); }
 
+function completedActions(card) {
+  const actions = new Set();
+  for (const message of card.timeline?.messages || []) {
+    if (message.role !== 'our' || message.status !== 'confirmed' || message.isAfterLatestCustomer !== true) continue;
+    if (message.kind === 'card') {
+      const label = ['企业微信名片', '报价留资卡', '微信名片'].includes(message.text) ? message.text : '卡片';
+      actions.add('发送' + label);
+    } else if (message.kind === 'text' || message.kind === 'contact_fallback') actions.add('回复客户');
+  }
+  if (card.details?.contacts?.some(item => item.kind === 'wecom_added' && item.verified === true)) actions.add('确认已加企微');
+  if (actions.size) return [...actions].join('、');
+  return card.fields?.['我已完成'] === '已读取当前客户资料' ? '已读取当前客户资料' : '尚无已确认操作';
+}
+
 export function renderCardText(card) {
   const f = card.fields || {};
-  return [LABELS[card.kind], ...(card.accountName ? ['账号：' + card.accountName] : []),
+  return [LABELS[card.kind], '小红书账号：' + (bounded(card.accountName, 80) || '未记录'),
     '客户：' + (f['客户'] || ''), '想了解：' + (f['想了解'] || ''),
-    '联系方式：' + (f['联系方式'] || ''), '我已完成：' + (f['我已完成'] || ''), '下一步：' + (f['下一步'] || '')].join('\n');
+    '联系方式：' + (f['联系方式'] || ''), '我已完成：' + completedActions(card), '下一步：' + (f['下一步'] || '')].join('\n');
 }
 
 export function safeLogProjection(card) {

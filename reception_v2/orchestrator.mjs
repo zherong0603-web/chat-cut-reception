@@ -1,7 +1,7 @@
 import { DEFAULT_CARD } from './account-config.mjs';
 import { CARD_CLICK_ACK_TEXT, ConversationState, normalizeText } from './domain.mjs';
 import { platformTimeInReplyWindow, replyWindowStartMs, sidebarTimeInReplyWindow, REPLY_WINDOW_START } from './reply-schedule.mjs';
-import { classifyIntent, isContactAdded, isPeerProfile } from './responder.mjs';
+import { classifyIntent, isContactAdded, isPeerProfile, isRefusal } from './responder.mjs';
 
 function activeInboundMessages(scope) {
   return (scope.messages || []).filter(message => message.isCustomerText === true || message.isEntryHint === true)
@@ -78,6 +78,7 @@ export function createOrchestrator(deps) {
   };
   const clock=deps.now;
   const startedAt = clock();
+  let lastPollStartedAt = null;
   const replyWindow=()=>deps.replySchedule?.state?.()||{allowed:true,timezone:'Asia/Shanghai',localDate:null,localTime:null,reason:'unrestricted'};
   const sourceWindowOptions=()=>({overrideDates:replyWindow().allDay===true?[replyWindow().overrideDate]:[]});
   const sourceTimeEligible=platformTimeMs=>!deps.replySchedule||platformTimeInReplyWindow(platformTimeMs,clock(),sourceWindowOptions());
@@ -143,14 +144,15 @@ export function createOrchestrator(deps) {
   }
 
 
-  async function processRow(row, { contactOnly = false } = {}) {
+  async function processRow(row, { contactOnly = false, liveSinceMs = null } = {}) {
     if (!row || typeof row.uid !== 'string') throw new TypeError('sidebar_row_required');
     const window=replyWindow();if(!window.allowed)return {state:'outside_reply_hours',skipped:true,reply_window:window};
     if(state.processing) throw new Error('orchestrator_busy');
     state.processing = true;
     try {
       const cardClickCandidate=supportsWeCom && /对方已点击你的企业微信联系卡/.test(String(row.preview||''))&&rowInCurrentShift(row);
-      const priorState = deps.store.getConversation(deps.accountId, row.uid)?.state;
+      const previous = deps.store.getConversation(deps.accountId, row.uid);
+      const priorState = previous?.state;
       const initial = deps.store.getContactEvidence(deps.accountId, row.uid);
       let knownAt = initial.knownAt ?? Infinity;
       let contactKnown = Number.isFinite(knownAt);
@@ -168,9 +170,13 @@ export function createOrchestrator(deps) {
       }
       let scope = await deps.selectConversation(row.uid);
       let scopeReadAtMs = clock();
+      const firstReadAt = scopeReadAtMs;
+      let firstProfileWeCom = false;
       if (!scope || scope.accountId !== deps.accountId || scope.conversationId !== row.uid) throw new Error('selected_scope_mismatch');
       const refreshContactEvidence = () => {
         const saved = deps.store.getContactEvidence(scope.accountId, scope.conversationId);
+        firstProfileWeCom = initial.knownAt === null && saved.wecomAt !== null &&
+          saved.wecomAt >= firstReadAt && saved.wecomAt <= clock();
         const declarations = (scope.messages || []).filter(message => message.isCustomerText &&
           Number.isFinite(message.platformTimeMs) && message.platformTimeMs <= scopeReadAtMs && isContactAdded(message.text));
         const declaredAt = Math.min(...declarations.map(message => message.platformTimeMs));
@@ -198,20 +204,37 @@ export function createOrchestrator(deps) {
         customerText: history.findLast(message => message.isCustomerText === true)?.text || '',
         history, facts: deps.facts, nickname: scope.nickname || row.nickname,
       });
-      const routeFor = intent => {
-        const personal = deps.personalCard && intent.kind === 'contact';
-        if (personal && !deps.personalSender) throw new Error('personal_sender_required');
-        const card = personal ? deps.personalCard : defaultCard;
-        return { card, sender: personal ? deps.personalSender : deps.sender,
-          channel: card?.kind ?? (card ? 'wecom' : 'text') };
-      };
+      // A legacy form or personal card never authorizes collecting contact details.
+      const route = {card: supportsWeCom ? defaultCard : null, sender:deps.sender,
+        channel:supportsWeCom ? 'wecom' : 'text'};
       const excluded = intent => peerProfile || ['refusal','peer_cooperation','unsupported_business','personal_shipping'].includes(intent.kind);
       const preIntent = intentFor(currentInbound);
-      const preRoute = routeFor(preIntent);
       const preExcluded = excluded(preIntent);
+      // The profile timestamp is when we first saw the badge, not when the
+      // customer added us. Preserve only the new question that caused this read.
+      const opening = currentInbound.at(-1);
+      const currentQuestion = () => {
+        if (!deps.replySchedule || contactOnly || preExcluded || contactKnown ||
+            priorState === ConversationState.CONTACT_OBTAINED || priorState === ConversationState.NEEDS_HUMAN ||
+            !opening?.isCustomerText || opening.direction !== 'left' || opening.type !== 'TEXT' ||
+            opening.ai || opening.system || !sourceTimeEligible(opening.platformTimeMs) ||
+            opening.platformTimeMs < startedAt || opening.platformTimeMs > firstReadAt ||
+            opening.platformTimeMs <= (previous?.latestInboundAtMs ?? -Infinity)) return null;
+        if (row.needsReply !== true && (liveSinceMs === null || opening.platformTimeMs < liveSinceMs)) return null;
+        const prefixes = [`jarvis-msg-${scope.accountId}.${row.uid}.`, `jarvis-msg-${row.uid}.${scope.accountId}.`];
+        if (!prefixes.some(prefix => opening.nativeId?.startsWith(prefix) && opening.nativeId.length > prefix.length)) return null;
+        const time = new Date(opening.platformTimeMs + 8 * 3600_000).toISOString().slice(11,19);
+        const preview = normalizeText(row.preview || '').replace(/^\[超时未回复\]\s*/, '');
+        if (row.time !== time || !preview || preview !== normalizeText(opening.text)) return null;
+        if (currentInbound.some(item => item.isCustomerText && sourceTimeEligible(item.platformTimeMs) && isRefusal(item.text))) return null;
+        if (!['price','identity','support_waiting'].includes(preIntent.kind) &&
+            !/[？?]|请问|想了解|怎么|多少|哪里|如何|能不能|是否|[吗么]$/.test(opening.text)) return null;
+        return {...opening};
+      };
+      const pendingQuestion = currentQuestion();
       if(peerProfile&&!hasCustomerSpeech)return {state:ConversationState.STOPPED,reason:'peer_profile_silent'};
       if(contactOnly&&preExcluded)return {state:ConversationState.STOPPED,reason:'excluded_contact_scan_skipped'};
-      if (!contactOnly || (cardClickedToday && !serviceOnly())) await preRoute.sender.enterHumanMode(scope,Math.max(...sourceMessages(scope).map(message=>message.platformTimeMs),...(currentNativeClick?[currentNativeClick.platformTimeMs]:[])));
+      if (!contactOnly || (cardClickedToday && !serviceOnly())) await route.sender.enterHumanMode(scope,Math.max(...sourceMessages(scope).map(message=>message.platformTimeMs),...(currentNativeClick?[currentNativeClick.platformTimeMs]:[])));
 
       let cardClickAck=null;
       const acknowledgeCardClick = async () => {
@@ -220,11 +243,11 @@ export function createOrchestrator(deps) {
         if(!sourceTimeEligible(clickTime))return {state:'outside_inbound_reply_window',skipped:true};
         const clickTurn=deps.store.ingestInbound({accountId:scope.accountId,conversationId:scope.conversationId,eventId,text:'',type:'CARD_CLICK',platformTimeMs:clickTime,nickname:scope.nickname,minTurnOpenedAtMs:sourceWindowStart(),evidence:{source:'platform_ui',preview:row.preview}});
         if(!sourceTimeEligible(clickTurn.openedAtMs))return {state:'outside_inbound_reply_window',skipped:true};
-        if (serviceOnly() || preRoute.channel !== 'wecom') return;
+        if (serviceOnly() || route.channel !== 'wecom') return;
         const content=CARD_CLICK_ACK_TEXT;
         try{
           const intent=deps.store.createIntent({turnId:clickTurn.turnId,kind:'text',content});
-          cardClickAck=await preRoute.sender.sendText(intent.intentId,scope,clickTurn.openedAtMs);
+          cardClickAck=await route.sender.sendText(intent.intentId,scope,clickTurn.openedAtMs);
         }catch(error){if(error?.message!=='duplicate_outbound_content')throw error;cardClickAck={state:'already_acknowledged'};}
       };
 
@@ -312,8 +335,13 @@ export function createOrchestrator(deps) {
         const messages = sourceMessages(scope);
         if (!serviceOnly()) return messages;
         const lastReply = Math.max(lastConfirmedReplyAt(), deps.store.getLatestTextSubmissionAt(scope.accountId, scope.conversationId) ?? -Infinity);
+        const stillPending = firstProfileWeCom && pendingQuestion && (scope.messages || []).every(item =>
+          item.platformTimeMs < pendingQuestion.platformTimeMs ||
+          (item.nativeId === pendingQuestion.nativeId && item.platformTimeMs === pendingQuestion.platformTimeMs &&
+            item.isCustomerText && item.text === pendingQuestion.text));
         return messages.filter(message => message.isCustomerText === true && message.platformTimeMs >= questionStart &&
-          (!contactKnown || message.platformTimeMs >= knownAt) && message.platformTimeMs > lastReply && message.platformTimeMs <= scopeReadAtMs);
+          (!contactKnown || message.platformTimeMs >= knownAt || (stillPending && message.nativeId === pendingQuestion.nativeId)) &&
+          message.platformTimeMs > lastReply && message.platformTimeMs <= scopeReadAtMs);
       };
       const ingestVisible = () => {
         let changed = false;
@@ -361,7 +389,7 @@ export function createOrchestrator(deps) {
       // A second customer message can change the requested card during the quiet period.
       const inbound = activeInboundMessages(scope);
       const finalIntent = intentFor(inbound);
-      const { card, sender, channel } = routeFor(finalIntent);
+      const { card, sender, channel } = route;
       const laterContacts = preExcluded || excluded(finalIntent) ? {} : await observeContacts(scope);
       refreshContactEvidence();
       if (laterContacts.handled && (!contactKnown || laterContacts.handled.state !== ConversationState.CONTACT_OBTAINED)) return laterContacts.handled;
@@ -555,7 +583,9 @@ export function createOrchestrator(deps) {
   }
 
   async function pollOnce() {
+    const liveSinceMs = lastPollStartedAt, started = clock();
     const sidebar = await deps.readSidebar();const window=replyWindow();
+    lastPollStartedAt = started;
     if(!window.allowed){state.baselineReady=true;state.lastWindowAllowed=false;state.sourceRechecks.clear();setBaseline(sidebar.rows||[]);return {processed:0,failed:[],successfulRead:true,reply_window:window};}
     if(state.lastWindowAllowed===false)state.lastWindowAllowed=true;
     if (!state.baselineReady) return sweepVisibleOverdue();
@@ -573,7 +603,7 @@ export function createOrchestrator(deps) {
     });
     for (const row of candidates) {
       try {
-        const result=recordSourceResult(row,await processRow(row));
+        const result=recordSourceResult(row,await processRow(row,{liveSinceMs}));
         state.seen.set(row.uid,fingerprint(row));
         if(row.needsReply===true)state.replyCheckAt.set(row.uid,clock()+1000);
         if (result.skipped) continue;

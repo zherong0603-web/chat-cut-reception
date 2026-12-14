@@ -99,7 +99,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         let url = runtime.appendingPathComponent("reception-v2-health.json")
         guard let data = try? Data(contentsOf: url),
               let status = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { return }
-        guard let alert = receptionHealthAlert(status) else {
+        guard let alert = receptionHealthAlert(status, runtimeName: runtime.lastPathComponent) else {
             healthPanel?.orderOut(nil)
             healthPanel = nil
             shownIncident = nil
@@ -118,7 +118,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     func makeHealthPanel(_ alert: ReceptionHealthAlert) -> CardPanel {
-        let bounds = NSRect(x: 0, y: 0, width: 430, height: 176)
+        let bounds = NSRect(x: 0, y: 0, width: 430, height: 206)
         let window = CardPanel(contentRect: bounds, styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)
         let screen = NSScreen.main?.visibleFrame ?? NSRect(x: 0, y: 0, width: 1440, height: 900)
         window.setFrameOrigin(NSPoint(x: screen.maxX - bounds.width - 24, y: screen.maxY - bounds.height - 24))
@@ -132,8 +132,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         let title = NSTextField(labelWithString: alert.title)
         title.font = .boldSystemFont(ofSize: 17)
         title.textColor = .systemRed
-        title.frame = NSRect(x: 18, y: 132, width: 394, height: 25)
+        title.frame = NSRect(x: 18, y: 162, width: 394, height: 25)
         content.addSubview(title)
+        let account = NSTextField(labelWithString: "小红书账号  " + alert.accountName)
+        account.font = .systemFont(ofSize: 14, weight: .semibold)
+        account.frame = NSRect(x: 18, y: 129, width: 394, height: 23)
+        content.addSubview(account)
         let time = DateFormatter()
         time.timeZone = TimeZone(identifier: "Asia/Shanghai")
         time.dateFormat = "MM-dd HH:mm:ss"
@@ -195,10 +199,21 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             document.addSubview(label)
             cursor += max(18, height) + gap
         }
+        func identity(_ label: String, _ value: String, size: CGFloat) -> NSTextField {
+            let field = NSTextField(wrappingLabelWithString: "")
+            let line = NSMutableAttributedString(string: label + "  ", attributes: [
+                .font: NSFont.systemFont(ofSize: 12, weight: .medium), .foregroundColor: secondary
+            ])
+            line.append(NSAttributedString(string: value, attributes: [
+                .font: NSFont.systemFont(ofSize: size, weight: .semibold), .foregroundColor: ink
+            ]))
+            field.attributedStringValue = line
+            field.maximumNumberOfLines = 0
+            field.lineBreakMode = .byCharWrapping
+            return field
+        }
         let statusWidth: CGFloat = min(178, max(72, CGFloat(presentation.contact.count) * 12 + 16))
-        let name = NSTextField(wrappingLabelWithString: presentation.customer)
-        name.font = .systemFont(ofSize: 14, weight: .semibold)
-        name.textColor = ink
+        let name = identity("客户", presentation.customer, size: 14)
         let nameHeight = max(20, ceil(name.sizeThatFits(NSSize(width: bodyWidth - statusWidth - 12, height: 10000)).height))
         name.frame = NSRect(x: 0, y: cursor, width: bodyWidth - statusWidth - 12, height: nameHeight)
         document.addSubview(name)
@@ -238,8 +253,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         let documentHeight = ceil(cursor)
         document.frame.size.height = documentHeight
         let screen = NSScreen.main?.visibleFrame ?? NSRect(x: 0, y: 0, width: 1440, height: 900)
-        let bodyHeight = min(documentHeight, max(180, screen.height - 210))
-        let size = NSSize(width: width, height: 64 + bodyHeight + 72)
+        let closeFrame = NSRect(x: width - 96, y: 18, width: 76, height: 32)
+        let title = identity("小红书账号", presentation.accountName, size: 15)
+        let titleWidth = closeFrame.minX - padding - 12
+        let titleHeight = max(22, ceil(title.sizeThatFits(NSSize(width: titleWidth, height: 10000)).height))
+        title.frame = NSRect(x: padding, y: 23, width: titleWidth, height: titleHeight)
+        let headerHeight = max(64, title.frame.maxY + 16)
+        let bodyHeight = min(documentHeight, max(80, screen.height - headerHeight - 72 - 72))
+        let size = NSSize(width: width, height: headerHeight + bodyHeight + 72)
         let panel = CardPanel(contentRect: NSRect(origin: .zero, size: size), styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)
         panel.appearance = NSAppearance(named: .aqua)
         panel.level = .floating
@@ -255,10 +276,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         content.layer?.cornerRadius = 16
         content.layer?.masksToBounds = true
         panel.contentView = content
-        let title = NSTextField(labelWithString: "客户接待")
-        title.font = .systemFont(ofSize: 14, weight: .semibold)
-        title.textColor = ink
-        title.frame = NSRect(x: padding, y: 23, width: 240, height: 22)
         content.addSubview(title)
         func button(_ title: String, action: Selector, frame: NSRect) -> CardButton {
             let control = CardButton(title: title, target: self, action: action)
@@ -270,10 +287,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             content.addSubview(control)
             return control
         }
-        let close = button("关闭 ×", action: #selector(dismissCard(_:)), frame: NSRect(x: width - 96, y: 18, width: 76, height: 32))
+        let close = button("关闭 ×", action: #selector(dismissCard(_:)), frame: closeFrame)
         close.identifier = NSUserInterfaceItemIdentifier("close-card")
         close.toolTip = "关闭当前提醒，本批旧提醒不会再弹出"
-        let scroll = NSScrollView(frame: NSRect(x: padding, y: 64, width: bodyWidth, height: bodyHeight))
+        let scroll = NSScrollView(frame: NSRect(x: padding, y: headerHeight, width: bodyWidth, height: bodyHeight))
         scroll.hasVerticalScroller = documentHeight > bodyHeight
         scroll.autohidesScrollers = true
         scroll.scrollerStyle = .overlay

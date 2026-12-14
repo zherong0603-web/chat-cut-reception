@@ -28,6 +28,7 @@ struct ReceptionDialogueLine {
 }
 
 struct ReceptionCardPresentation {
+    let accountName: String
     let customer: String
     let contact: String
     let openedAt: String
@@ -104,10 +105,9 @@ func receptionCardPresentation(_ card: [String: Any]) -> ReceptionCardPresentati
     let contacts = details["contacts"] as? [[String: Any]] ?? []
     if contacts.contains(where: { $0["kind"] as? String == "wecom_added" && $0["verified"] as? Bool == true }) { completed.append("确认已加企微") }
     if completed.isEmpty, fields["我已完成"] == "已读取当前客户资料" { completed.append("已读取当前客户资料") }
-    let customer = usefulPopupText(fields["客户"]) ?? "客户名称未留存"
-    let account = usefulPopupText(card["accountName"])
     return ReceptionCardPresentation(
-        customer: account.map { $0 + " · " + customer } ?? customer,
+        accountName: usefulPopupText(card["accountName"]) ?? "未记录",
+        customer: usefulPopupText(fields["客户"]) ?? "客户名称未留存",
         contact: usefulPopupText(fields["联系方式"]) ?? "尚未获得联系方式",
         openedAt: usefulPopupText(timeline["openedAt"]) ?? "开口时间未留存",
         latestReplyStatus: latestReplyStatus,
@@ -144,6 +144,7 @@ func loadPendingAcknowledgements(from url: URL) -> Set<String> {
 }
 
 struct ReceptionHealthAlert {
+    let accountName: String
     let kind: String
     let title: String
     let action: String
@@ -154,8 +155,18 @@ struct ReceptionHealthAlert {
     }
 }
 
-func receptionHealthAlert(_ status: [String: Any], now: Date = Date()) -> ReceptionHealthAlert? {
+private func healthAccount(_ runtimeName: String?) -> (name: String, launcher: String?) {
+    switch runtimeName {
+    case ".runtime": return ("运去哪海外仓", "重新登录小红书.command")
+    case ".runtime-yqn": return ("运去哪（YQN）海外仓", "登录运去哪YQN海外仓.command")
+    case ".runtime-yunquna": return ("运去哪", "登录运去哪.command")
+    default: return ("未识别", nil)
+    }
+}
+
+func receptionHealthAlert(_ status: [String: Any], runtimeName: String? = nil, now: Date = Date()) -> ReceptionHealthAlert? {
     guard status["armed"] as? Bool == true else { return nil }
+    let account = healthAccount(runtimeName)
     let clock = ISO8601DateFormatter()
     func date(_ key: String) -> Date? {
         guard let value = status[key] as? String else { return nil }
@@ -167,7 +178,9 @@ func receptionHealthAlert(_ status: [String: Any], now: Date = Date()) -> Recept
     let lastRead = date("last_successful_sidebar_read_at")
     let issue: (String, String, String)
     if status["error"] as? String == "auth_required" {
-        issue = ("auth_required", "紧急：小红书登录失效，自动接待已停止", "请从项目目录打开“重新登录小红书.command”，完成原账号验证。")
+        let action = account.launcher.map { "请双击项目目录里的“" + $0 + "”，用上方账号扫码登录。" }
+            ?? "暂时无法确认是哪个账号，请先核对接待自检结果。"
+        issue = ("auth_required", "紧急：小红书登录失效，自动接待已停止", action)
     } else if status["running"] as? Bool == false {
         issue = ("worker_stopped", "紧急：小红书自动接待已停止", "后台服务当前未运行，请查看接待自检。")
     } else if date("last_tick_at_utc").map({ now.timeIntervalSince($0) > 90 }) ?? true {
@@ -177,5 +190,5 @@ func receptionHealthAlert(_ status: [String: Any], now: Date = Date()) -> Recept
         if lastRead == nil, let started = date("started_at_utc"), now.timeIntervalSince(started) <= 90 { return nil }
         issue = ("sidebar_stalled", "紧急：小红书消息读取中断", "后台未取得新消息读取记录，请查看接待自检。")
     } else { return nil }
-    return ReceptionHealthAlert(kind: issue.0, title: issue.1, action: issue.2, lastRead: lastRead)
+    return ReceptionHealthAlert(accountName: account.name, kind: issue.0, title: issue.1, action: issue.2, lastRead: lastRead)
 }

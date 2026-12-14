@@ -36,7 +36,7 @@ private func testSecondaryAccountPresentation() {
         ]]
     ]
     let dialogue = receptionCardPresentation(card)
-    precondition(dialogue.customer.contains("测试副号") && dialogue.customer.contains("测试客户"))
+    precondition(dialogue.accountName == "测试副号" && dialogue.customer == "测试客户")
     precondition(dialogue.lines.map(\.text) == ["报价留资卡已发出", "微信名片：未确认发出", "卡片：发送失败"])
     precondition(dialogue.completed == "发送报价留资卡")
     let primary = receptionCardPresentation(["timeline": ["messages": [
@@ -52,6 +52,7 @@ private func testDialoguePresentation() {
         "details": ["customerText": "想了解仓储服务"]
     ]
     let recovered = receptionCardPresentation(legacy)
+    precondition(recovered.accountName == "未记录")
     precondition(recovered.customer == "测试客户")
     precondition(recovered.openedAt == "开口时间未留存")
     precondition(recovered.lines.first?.text == "想了解仓储服务", "legacy placeholder must not hide saved customer speech")

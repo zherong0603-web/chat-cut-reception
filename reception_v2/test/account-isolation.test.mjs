@@ -98,3 +98,34 @@ test('a broken sibling does not disable an isolated account and no stale config 
   fs.unlinkSync(file(b));
   assert.throws(() => accounts.assertAccountIsolation(account, {cwd}), /account_config_not_found/);
 });
+
+test('secondary enterprise cards must match the native owner, asset and staff evidence',t=>{
+  const {cwd,write,inspect} = fixture(t);
+  for(const slot of [b,c]){
+    const name=slot===c?'运去哪':'运去哪YQN海外仓';
+    const card={title:'企微_'+name, visibleName:name, id:slot===c?'523':'524',
+      csaAccountNo:slot===c?'1234':'5678',corpName:accounts.DEFAULT_CARD.corpName};
+    const config={...slot,card,personalCard:undefined,channel:'wecom'};
+    write(config);
+    assert.throws(()=>inspect(slot),/wecom_identity/);
+    const proof={accountId:slot.accountId,verifiedOwner:slot.accountId,accountName:slot.accountName,
+      ...card,id:Number(card.id),name,cardType:'ad_wecom_consultation',nativeTitle:card.title,buttonVerified:true};
+    const save=data=>fs.writeFileSync(path.join(cwd,slot.runtimeDir,'wecom-identity.json'),JSON.stringify(data));
+    for(const key of Object.keys(proof).filter(key=>key!=='visibleName')){
+      save({...proof,[key]:'mismatch'});
+      assert.throws(()=>inspect(slot),/wecom_identity/,key);
+    }
+    save(proof);
+    inspect(slot);
+    write({...config,card:{...card,csaAccountNo:'456'}});
+    assert.throws(()=>inspect(slot),/wecom_identity/);
+    write(config);
+  }
+
+  const alias={...b,card:undefined,personalCard:undefined,cardTitle:'企微_运去哪YQN海外仓',
+    cardId:'523',cardCsaAccountNo:'5678',cardVisibleName:'运去哪YQN海外仓',cardCorpName:accounts.DEFAULT_CARD.corpName};
+  write(alias);
+  assert.throws(()=>inspect(c),/duplicate_wecom_identity/);
+  write({...alias,cardId:'777',cardCsaAccountNo:'1234'});
+  assert.throws(()=>inspect(c),/duplicate_wecom_identity/);
+});

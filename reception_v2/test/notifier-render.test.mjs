@@ -5,7 +5,20 @@ import { CARD_CLICK_ACK_TEXT } from '../domain.mjs';
 test('renderer displays five fields and hides details by default',()=>{
   const text=renderCardText({kind:'ready_to_follow',fields:{'客户':'Kusu','想了解':'美国仓报价','联系方式':'手机号 17300006725','我已完成':'已发文字和企微卡','下一步':'联系客户'},details:{customer_text:'报价多少'}});
   for(const value of ['可以跟进','Kusu','美国仓报价','17300006725','联系客户'])assert.match(text,new RegExp(value));
-  assert.doesNotMatch(text,/报价多少/);
+  assert.doesNotMatch(text,/报价多少|已发文字|已发出/);
+  assert.match(text,/小红书账号：未记录/);
+});
+test('plain notices credit only confirmed replies to this customer message',()=>{
+  const card={kind:'ready_to_follow',accountName:'测试账号',fields:{客户:'测试客户',我已完成:'已发文字和企微卡'},
+    timeline:{messages:[
+      {role:'our',kind:'text',status:'confirmed',isAfterLatestCustomer:false},
+      {role:'our',kind:'card',status:'uncertain',isAfterLatestCustomer:true,text:'报价留资卡'},
+    ]}};
+  assert.match(renderCardText(card),/我已完成：尚无已确认操作/);
+  card.timeline.messages[0].isAfterLatestCustomer=true;
+  assert.match(renderCardText(card),/我已完成：回复客户\n/);
+  card.timeline.messages[1].status='confirmed';
+  assert.match(renderCardText(card),/我已完成：回复客户、发送报价留资卡\n/);
 });
 test('receipt timeline includes exact customer time and distinguishes uncertain sends',async()=>{
  const {buildReceptionTimeline}=await import('../notifier-store.mjs');

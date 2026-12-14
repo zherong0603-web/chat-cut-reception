@@ -763,6 +763,82 @@ for (const [kind, value] of [['phone', '138'+'0'.repeat(8)], ['wechat', 'example
   });
 }
 
+function firstWeComRead(t, { delayed = false, textOnly = false, text = '美国仓怎么报价？', age = 0 } = {}) {
+  const at = Date.parse('2026-12-14T18:10:00+08:00');
+  const f = scheduledNativeFixture({ now: at, sourceTime: at - age, preview: text });
+  t.after(() => { f.store.close(); fs.rmSync(f.dir, {recursive:true, force:true}); });
+  const row = f.rows[0], message = f.scope.messages[0];
+  message.text = text;
+  let now = at - 1000, reads = 0;
+  const contact = {accountId, conversationId:u1, kind:'wecom_added', source:'profile', verified:true, value:'已添加企微'};
+  const o = createOrchestrator({...f.o.deps, ...(textOnly ? {card:null} : {}),
+    now: () => now, sleep: async ms => { now += ms; },
+    replySchedule: createReplySchedule({now: () => now}),
+    readContacts: async () => ++reads === 1 && delayed ? [] : [contact],
+  });
+  now = at + 100;
+  return {...f, o, at, row, message, contact};
+}
+
+for (const delayed of [false, true]) {
+  test(`first verified WeCom read on ${delayed ? 'reread' : 'arrival'} preserves only the new unanswered question`, async t => {
+    const f = firstWeComRead(t, {delayed, textOnly:delayed});
+    const requests = [];
+    f.o.deps.composeReply = args => { requests.push(args); return composeReply(args); };
+    const result = await f.o.processRow(f.row);
+    await f.o.processRow(f.row);
+    assert.equal(result.text?.state, 'sent');
+    assert.equal(requests.length, 1);
+    assert.equal(requests[0].wecomAdded, true);
+    assert.equal(requests[0].contactKnown, true);
+    assert.equal(requests[0].customerText, f.message.text);
+    assert.ok(f.store.getContactEvidence(accountId,u1).wecomAt > f.at);
+    assert.equal(f.state.calls.filter(c => c === 'text-send').length, 1);
+    assert.equal(f.state.calls.includes('card-send'), false);
+    assert.doesNotMatch(result.reply.text, /加我|点开|名片|留个|电话|微信号/);
+  });
+}
+
+test('first verified WeCom read accepts an unmarked opening that arrived between two live sidebar reads', async t => {
+  const f = firstWeComRead(t);
+  let now = f.at - 1000;
+  let rows = [];
+  const o = createOrchestrator({...f.o.deps, readSidebar:async () => ({rows}), now:() => now,
+    replySchedule:createReplySchedule({now:() => now})});
+  await o.pollOnce();
+  now = f.at + 100;
+  rows = [{...f.row,needsReply:false}];
+  await o.pollOnce();
+  assert.deepEqual(f.state.calls.filter(call => call.endsWith('-send')), ['text-send']);
+});
+
+for (const scenario of ['restart', 'already answered', 'uncertain', 'profile scan', 'thanks', 'greeting', 'unmarked scan',
+  'refusal', 'side preview differs', 'prior handoff', 'newer customer message', 'unbound source']) {
+  test(`first verified WeCom read never reopens ${scenario}`, async t => {
+    const f = firstWeComRead(t, {age: scenario === 'restart' ? 2000 : 0,
+      text: ({thanks:'谢谢', greeting:'你好', refusal:'不要再联系我'})[scenario]});
+    if (scenario === 'restart') f.row.time = '18:09:58';
+    if (scenario === 'unmarked scan') f.row.needsReply = false;
+    if (scenario === 'side preview differs') f.row.preview = '已回答';
+    if (scenario === 'unbound source') f.message.nativeId = 'unscoped';
+    if (scenario === 'prior handoff') f.store.upsertContact({...f.contact, observedAtMs:f.at + 50});
+    if (scenario === 'already answered' || scenario === 'newer customer message') {
+      const replied = scenario === 'already answered';
+      f.scope.messages.push({...f.message,nativeId:f.message.nativeId+'2',platformTimeMs:f.at+50,
+        direction:replied?'right':'left',isCustomerText:!replied,text:replied?'已回答':'好的'});
+    }
+    if (scenario === 'uncertain') {
+      const turn = f.store.ingestInbound({accountId,conversationId:u1,eventId:f.message.nativeId,
+        platformTimeMs:f.at,text:f.message.text});
+      const intent = f.store.createIntent({turnId:turn.turnId,kind:'text',content:'先前回复'});
+      f.store.markSending(intent.intentId,f.at+10);
+      f.store.markUncertain(intent.intentId,{});
+    }
+    await f.o.processRow(f.row,{contactOnly:scenario==='profile scan'});
+    assert.deepEqual(f.state.calls, []);
+  });
+}
+
 test('explicit text-only mode ignores WeCom clicks and never falls back to the default card', async () => {
   const f = scheduledNativeFixture({ preview: '对方已点击你的企业微信联系卡' });
   const requests = [];
@@ -784,12 +860,17 @@ test('explicit text-only mode ignores WeCom clicks and never falls back to the d
 });
 
 for (const [question, channel] of [['怎么联系', 'personal'], ['美国仓报价', 'lead']]) {
-  test(`the ${channel} route uses only its own sender and card`, async () => {
+  test(`the old ${channel} route answers in chat without a card`, async () => {
     const f = scheduledNativeFixture();
     f.scope.messages[0].text = question;
     const issued = [];
     const sender = kind => ({
       enterHumanMode: async () => ({}),
+      sendText: async id => {
+        assert.doesNotMatch(f.store.getIntent(id).content,/微信号|名片|电话|报价单/);
+        issued.push([kind,'text']);
+        return {state:'sent'};
+      },
       sendTextAndCard: async (textId, cardId) => {
         issued.push([kind, f.store.getIntent(cardId).payload.cardTitle]);
         return { text: { state: 'sent' }, card: { state: 'sent' } };
@@ -799,12 +880,12 @@ for (const [question, channel] of [['怎么联系', 'personal'], ['美国仓报�
       personalCard: { kind: 'personal', title: '个人名片' },
       sender: sender('lead'), personalSender: sender('personal'),
       composeReply: args => {
-        assert.equal(args.channel, channel);
-        return { text: '请看下方卡片。', offerCard: true };
+        assert.equal(args.channel, 'text');
+        return { text: '您想了解哪项服务？', offerCard: true };
       } });
     try {
       await o.processRow(f.rows[0]);
-      assert.deepEqual(issued, [[channel, channel === 'lead' ? '报价单' : '个人名片']]);
+      assert.deepEqual(issued, [['lead','text']]);
     } finally {
       f.store.close();
       fs.rmSync(f.dir, { recursive: true, force: true });
@@ -879,12 +960,17 @@ test('startup rejects an account mismatch even with an identical customer UID', 
   }
 });
 
-test('contact request during the short reread selects the personal card before submission', async () => {
+test('contact request during the short reread cannot select a personal card', async () => {
   const f = scheduledNativeFixture();
   const issued = [];
   let reads = 0;
   const sender = kind => ({
     enterHumanMode: async () => ({}),
+      sendText: async id => {
+        assert.doesNotMatch(f.store.getIntent(id).content,/微信号|名片|电话|报价单/);
+        issued.push([kind,'text']);
+        return {state:'sent'};
+      },
     sendTextAndCard: async (textId, cardId) => {
       issued.push([kind, f.store.getIntent(cardId).payload.cardTitle]);
       return { text: { state: 'sent' }, card: { state: 'sent' } };
@@ -899,7 +985,7 @@ test('contact request during the short reread selects the personal card before s
     } });
   try {
     await o.processRow(f.rows[0]);
-    assert.deepEqual(issued, [['personal', '个人名片']]);
+    assert.deepEqual(issued, [['lead','text']]);
   } finally {
     f.store.close();
     fs.rmSync(f.dir, { recursive: true, force: true });

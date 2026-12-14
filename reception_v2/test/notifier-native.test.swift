@@ -10,17 +10,23 @@ struct NotifierNativeTest {
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
         let file = directory.appendingPathComponent("reception-v2-notification-queue.json")
         let original: [[String: Any]] = [
-            ["noticeId": "native-a", "kind": "ready_to_follow", "fields": ["客户": "测试客户", "联系方式": "已添加企微", "下一步": "销售联系客户"], "details": ["customerText": "我要美国仓报价"]],
+            ["noticeId": "native-a", "kind": "ready_to_follow", "accountName": "测试品牌（甲）海外仓", "fields": ["客户": "测试客户", "联系方式": "已添加企微", "下一步": "销售联系客户"], "details": ["customerText": "我要美国仓报价"]],
             ["noticeId": "native-b", "kind": "ready_to_follow"]
         ]
         let originalData = try JSONSerialization.data(withJSONObject: original)
         try originalData.write(to: file)
         let delegate = AppDelegate()
-        let alert = ReceptionHealthAlert(kind: "worker_stopped", title: "紧急：小红书自动接待已停止",
-                                         action: "检查后台服务", lastRead: nil)
+        let alert = receptionHealthAlert(["armed": true, "error": "auth_required"], runtimeName: ".runtime-yqn")!
         let healthPanel = delegate.makeHealthPanel(alert)
         precondition(!healthPanel.isVisible && !healthPanel.canBecomeKey && !healthPanel.canBecomeMain)
         precondition(healthPanel.contentView?.subviews.contains { ($0 as? NSButton)?.title == "知道了" } == true)
+        let healthLabels = healthPanel.contentView!.subviews.compactMap { $0 as? NSTextField }
+        precondition(healthLabels.contains { $0.stringValue == "小红书账号  运去哪（YQN）海外仓" })
+        precondition(healthLabels.contains { $0.stringValue.contains("登录运去哪YQN海外仓.command") })
+        for field in healthLabels {
+            precondition(field.frame.height >= field.sizeThatFits(NSSize(width: field.frame.width, height: 10000)).height)
+            precondition(healthLabels.allSatisfy { $0 === field || !$0.frame.intersects(field.frame) })
+        }
         let card = delegate.makePanel(card: original[0])
         delegate.panel = card
         delegate.currentId = "native-a"
@@ -37,6 +43,19 @@ struct NotifierNativeTest {
         let history = control("查看完整记录", in: card)
         precondition(card.frame.height < 420, "short conversation must not leave a fixed tall blank panel")
         let scroll = content.subviews.compactMap({ $0 as? NSScrollView }).first!
+        func checkAccountHeader(_ name: String, in panel: NSPanel) {
+            let content = panel.contentView!
+            let header = content.subviews.compactMap { $0 as? NSTextField }.first { $0.stringValue == "小红书账号  " + name }
+            guard let header else { fatalError("missing full account name") }
+            let close = control("关闭 ×", in: panel)
+            let scroll = content.subviews.compactMap { $0 as? NSScrollView }.first!
+            precondition(content.bounds.contains(header.frame) && !header.frame.intersects(close.frame))
+            precondition(header.frame.maxY < scroll.frame.minY && close.frame.maxY < scroll.frame.minY)
+            precondition(header.frame.height >= header.sizeThatFits(NSSize(width: header.frame.width, height: 10000)).height)
+        }
+        checkAccountHeader("测试品牌（甲）海外仓", in: card)
+        let customer = scroll.documentView!.subviews.compactMap { $0 as? NSTextField }.first { $0.stringValue == "客户  测试客户" }
+        precondition(customer != nil, "customer must have a separate labeled row")
         precondition(scroll.frame.maxY < ack.frame.minY, "footer overlaps transcript")
         history.performClick(nil)
         precondition(delegate.expandedRecord, "full record action did not expand")
@@ -55,12 +74,15 @@ struct NotifierNativeTest {
         let saved = try JSONSerialization.jsonObject(with: Data(contentsOf: request)) as! [String: Any]
         precondition(saved["noticeIds"] as? [String] == ["native-a"], "only clicked card may be acknowledged")
         let second = delegate.makePanel(card: original[1])
+        checkAccountHeader("未记录", in: second)
         control("知道了", in: second).performClick(nil)
         let merged = try JSONSerialization.jsonObject(with: Data(contentsOf: request)) as! [String: Any]
         precondition(merged["noticeIds"] as? [String] == ["native-a", "native-b"], "a rapid second click must preserve first pending acknowledgement")
         precondition(loadPendingAcknowledgements(from: request) == ["native-a", "native-b"], "restart must retain pending acknowledgements")
         let longText = String(repeating: "这是客户的长消息，需要在正文中滚动查看。", count: 90)
-        let longCard = delegate.makePanel(card: ["fields": ["客户": "测试客户"], "details": ["customerText": longText]])
+        let longName = String(repeating: "测试账号全名", count: 10)
+        let longCard = delegate.makePanel(card: ["accountName": longName, "fields": ["客户": "测试客户"], "details": ["customerText": longText]])
+        checkAccountHeader(longName, in: longCard)
         _ = control("关闭 ×", in: longCard)
         _ = control("知道了", in: longCard)
         precondition(longCard.frame.height <= (NSScreen.main?.visibleFrame.height ?? 900) - 48)

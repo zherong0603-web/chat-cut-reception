@@ -69,6 +69,7 @@ export function nativeMessageMatchesOutboundIntent(row, intent, startedAtMs, car
     }
     if (value.contentType !== 'COMMERCIAL_BUSINESS_CARD' || value.name !== card.visibleName) return false;
     if (card.kind === 'personal') return value.cardType === 'ad_copy_wechat';
+    if (value.cardType !== undefined && value.cardType !== 'ad_wecom_consultation') return false;
     return value.csaAccountNo === card.csaAccountNo && value.corpName === card.corpName;
   }
   return type === 'TEXT' && String(message.content || '').trim() === String(intent.content || '').trim();
