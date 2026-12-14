@@ -38,10 +38,12 @@ test('successful login without successful message reads is not reported as ready
 test('readiness requires two fresh advancing successful reads for the exact account',async()=>{
  const {healthyReceptionPair}=await import('../relogin-service.mjs');
  const started=Date.parse('2026-11-19T10:30:00Z');
- const first={running:true,error:null,account_id:'a',last_tick_at_utc:'2026-11-19T10:30:05Z',last_successful_sidebar_read_at:'2026-11-19T10:30:05Z'};
+ const first={running:true,armed:true,started_at_utc:'2026-11-19T10:30:01Z',error:null,account_id:'a',last_tick_at_utc:'2026-11-19T10:30:05Z',last_successful_sidebar_read_at:'2026-11-19T10:30:05Z'};
  const second={...first,last_tick_at_utc:'2026-11-19T10:30:10Z',last_successful_sidebar_read_at:'2026-11-19T10:30:10Z'};
  assert.equal(healthyReceptionPair(first,second,'a',started),true);
  assert.equal(healthyReceptionPair(first,first,'a',started),false);
+ assert.equal(healthyReceptionPair(first,{...second,armed:false},'a',started),false);
+ assert.equal(healthyReceptionPair(first,{...second,started_at_utc:'2026-11-19T10:30:06Z'},'a',started),false);
  assert.equal(healthyReceptionPair(first,{...second,error:'auth_required'},'a',started),false);
  assert.equal(healthyReceptionPair(first,{...second,account_id:'other'},'a',started),false);
  assert.equal(healthyReceptionPair(first,{...second,last_successful_sidebar_read_at:'2026-11-16T11:00:00Z'},'a',started),false);

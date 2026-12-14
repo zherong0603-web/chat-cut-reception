@@ -7,6 +7,7 @@ import { DEFAULT_ACCOUNT_ID, loadAccountConfig, assertAccountIsolation } from '.
 import { readSidebar } from './sidebar.mjs';
 import { openBrowser, openInteractiveLogin } from './browser.mjs';
 import { acquireRuntimeLock, readHealth, readLockOwner } from './runtime.mjs';
+import { authorizeScan, guardLogin, makePublisher, openScanLogin, scanDir, scanSlot } from './scan-login.mjs';
 import { REPLY_WINDOW_DESCRIPTION } from './reply-schedule.mjs';
 
 export async function reloginReception({account, service, login = openInteractiveLogin, signal, installOnLogin = false}) {
@@ -26,9 +27,9 @@ export async function reloginReception({account, service, login = openInteractiv
 }
 
 export function healthyReceptionPair(first, second, accountId, resumedAtMs) {
-  const healthy = value => value?.running === true && value.error === null && value.account_id === accountId
+  const healthy = value => value?.running === true && value.armed === true && value.error === null && value.account_id === accountId
     && Date.parse(value.last_successful_sidebar_read_at) >= resumedAtMs && Date.parse(value.last_tick_at_utc) >= resumedAtMs;
-  return healthy(first) && healthy(second)
+  return healthy(first) && healthy(second) && first.started_at_utc === second.started_at_utc
     && Date.parse(second.last_successful_sidebar_read_at) > Date.parse(first.last_successful_sidebar_read_at)
     && Date.parse(second.last_tick_at_utc) > Date.parse(first.last_tick_at_utc);
 }
@@ -61,7 +62,7 @@ export function nativeOwner(activeKey, ids) {
   return [...owners][0];
 }
 
-async function registerTextAccount(root, account, configFile) {
+async function verifyOwner(account) {
   const browser = await openBrowser({
     profileDir:path.join(account.runtimeDir, 'isolated-browser-profile'),
     accountName:account.accountName, card:null, headless:true, replySchedule:{isAllowed:()=>false},
@@ -88,6 +89,11 @@ async function registerTextAccount(root, account, configFile) {
       accountId = owner;
     }
   } finally { await browser.close(); }
+  return accountId;
+}
+
+async function registerTextAccount(root,account,configFile) {
+  const accountId=await verifyOwner(account);
   const sibling = path.join(root,'.runtime-yqn','account.local.json');
   if (accountId === DEFAULT_ACCOUNT_ID ||
       (fs.existsSync(sibling) && accountId === JSON.parse(fs.readFileSync(sibling,'utf8')).accountId))
@@ -137,11 +143,35 @@ async function main() {
   }
   if (!process.env.XHS_PLAYWRIGHT_MODULE || !fs.existsSync(process.env.XHS_PLAYWRIGHT_MODULE)) throw new Error('playwright_module_required');
   let release = null, resumedAtMs = null;
+  const qrIndex = process.argv.indexOf('--qr');
+  const qr = qrIndex >= 0;
+  if (qr) {
+    const expected = scanSlot(process.argv[qrIndex+1]);
+    if (path.join(root,expected.dir)!==runtimeDir || expected.name!==account.accountName ||
+        'com.chatcut.reception-v2'+expected.suffix!==plist.Label) throw new Error('wrong_qr_slot');
+  }
+  const folder = scanDir(runtimeDir);
+  const releaseLogin = acquireRuntimeLock(folder);
+  const publish = qr ? makePublisher(folder,account.accountName) : ()=>{};
+  const marker=path.join(folder,'resume.json');
+  let nonce;
+  const login = qr ? async options=>{
+    const result=await openScanLogin({...options,publish});
+    if (!registering && await verifyOwner(account)!==account.accountId) throw Error('account_mismatch');
+    return result;
+  } : openInteractiveLogin;
   const controller = new AbortController();
   const disposeCancellation = registerLoginCancellation(controller);
   const service = {
     isLoaded,
-    stop: async () => { command('/bin/launchctl', ['bootout', serviceName]); },
+    stop: async () => {
+      if(qr) {
+        if(!authorizeScan({accountId:account.accountId,health:readHealth(runtimeDir),loaded:isLoaded()}))
+          throw Error('login_state_changed');
+        fs.writeFileSync(marker,JSON.stringify({nonce,label:plist.Label,loaded:true}),{mode:0o600,flag:'wx'});
+      }
+      command('/bin/launchctl', ['bootout', serviceName]);
+    },
     waitForStopped: async () => {
       const deadline = Date.now() + 10_000;
       while (readLockOwner(account.runtimeDir)) {
@@ -157,37 +187,68 @@ async function main() {
       }
       release?.(); release = null; resumedAtMs = Date.now();
       if (!isLoaded()) command('/bin/launchctl', ['bootstrap', domain, plistFile]);
+      if(qr && nonce && fs.existsSync(marker) && JSON.parse(fs.readFileSync(marker,'utf8')).nonce===nonce)
+        fs.rmSync(marker,{force:true});
     },
     verify: async () => {
       const deadline = Date.now() + 60_000;
-      let previous = null;
+      let previous = null, previousOwner = null;
       while (Date.now() < deadline) {
         const health = readHealth(account.runtimeDir);
-        if (readLockOwner(account.runtimeDir) && healthyReceptionPair(previous, health, account.accountId, resumedAtMs)) return {healthy: true, health};
+        const owner = readLockOwner(account.runtimeDir);
+        const now=Date.now();
+        const recent = sample => ['last_successful_sidebar_read_at','last_tick_at_utc'].every(key=>{
+          const age=now-Date.parse(sample?.[key]);
+          return age>=0 && age<15000;
+        });
+        if (owner?.nonce && owner.nonce === previousOwner && recent(previous) && recent(health) &&
+            Date.parse(health.started_at_utc)>=resumedAtMs && healthyReceptionPair(previous, health, account.accountId, resumedAtMs))
+          return {healthy:true,health,readings:[previous.last_successful_sidebar_read_at,health.last_successful_sidebar_read_at]};
+        previousOwner = owner?.nonce;
         previous = health;
         await sleep(5000);
       }
       return {healthy: false, error: readHealth(account.runtimeDir)?.error || 'successful_message_reads_not_verified'};
     },
   };
-  console.log(`请在即将打开的专用浏览器中，扫码或用手机号登录“${account.accountName}”。请保留此窗口，完成后会自动检查接待。`);
+  if (!qr) console.log(`请在即将打开的专用浏览器中，扫码或用手机号登录“${account.accountName}”。请保留此窗口，完成后会自动检查接待。`);
   try {
+    if (qr) {
+      nonce=guardLogin(folder,process.argv[qrIndex+1]);
+      publish('preparing');
+      const eligible = () => authorizeScan({accountId:account.accountId,health:readHealth(runtimeDir),loaded:isLoaded(),registering});
+      const deadline=Date.now()+25_000;
+      while (!eligible()) {
+        const h=readHealth(runtimeDir);
+        if (registering || !isLoaded() || h?.account_id!==account.accountId || h?.running ||
+            controller.signal.aborted || Date.now()>=deadline) {
+          publish('not_required');
+          return;
+        }
+        await sleep(300);
+      }
+    }
     let result;
     if (registering) {
       if (isLoaded()) throw new Error('unconfigured_service_already_loaded');
       await service.waitForStopped();
-      await openInteractiveLogin({profileDir:profile,accountName:account.accountName,visible:true,signal:controller.signal});
+      await login({profileDir:profile,accountName:account.accountName,visible:true,signal:controller.signal});
       await registerTextAccount(root,account,configFile);
       await service.start();
       result = {serviceResumed:true,...await service.verify()};
     } else {
-      result = await reloginReception({account, service, signal: controller.signal, installOnLogin:Boolean(slot)});
+      result = await reloginReception({account, service, login, signal: controller.signal, installOnLogin:Boolean(slot)});
     }
+    publish(result.healthy?'recovered':'unverified',null,{readings:result.readings});
     if (result.healthy) console.log('重新登录成功，已确认接待程序连续读取消息。回复时段：'+REPLY_WINDOW_DESCRIPTION+'。');
     else if (!result.serviceResumed) console.log('登录已保存。原接待服务未启用，已保留原来的停止状态。');
     else { console.error('登录已保存，接待程序已恢复启动，但尚未验证连续读取成功。请把此结果告诉 Codex。'); process.exitCode = 2; }
+  } catch (error) {
+    if (!qr) throw error;
+    publish(error.message==='qr_timeout'?'expired':'blocked',null,{reason:/^[a-z_]{2,48}$/.test(error.message)?error.message:'login_failed'});
+    process.exitCode=2;
   } finally {
-    release?.(); disposeCancellation();
+    release?.(); disposeCancellation(); releaseLogin();
   }
 }
 
