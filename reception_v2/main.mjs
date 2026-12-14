@@ -118,6 +118,12 @@ if(command==='login'){
   const pilotOne=args.includes('--pilot-one');const daemon=createRuntime({runtimeDir:runtime,accountId:ACCOUNT_ID,armed,pilotOne,deps:{...deps,replySchedule},initialRelease:lockRelease});
   const shutdown=async()=>{lifecycle.stopping=true;await daemon.stop();await stopNotifier();process.exit(0);};process.on('SIGTERM',shutdown);process.on('SIGINT',shutdown);
   try{await daemon.start();}catch(error){await stopNotifier();throw error;}
+  if (!pilotOne && fs.existsSync(path.join(runtime,'comment-read.enabled'))) {
+    try {
+      const {startCommentReader} = await import('./comment-reader.mjs');
+      startCommentReader(account, () => browser, deps.isStopping);
+    } catch { console.error('comment_reader_unavailable'); }
+  }
   if(pilotOne)await stopNotifier();
   console.log(JSON.stringify(safeRuntimeStatus(daemon.status()),null,2));
 }else{throw new Error('unknown_command');}
