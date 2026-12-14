@@ -1,6 +1,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import os from 'node:os';
+import {isDeepStrictEqual} from 'node:util';
 import {fileURLToPath, pathToFileURL} from 'node:url';
 import {randomUUID} from 'node:crypto';
 import {spawn,spawnSync} from 'node:child_process';
@@ -22,11 +23,36 @@ export function scanSlot(key) {
   return slots.get(key);
 }
 
-export function authorizeScan({accountId,health,loaded,registering=false,now=Date.now()}) {
-  if(registering)return loaded===false && health===null;
-  const age=now-Date.parse(health?.recorded_at_utc);
-  return Boolean(accountId && loaded && health?.account_id===accountId && health.armed===true &&
-    health.error==='auth_required' && age>=0 && age<60_000);
+export function matchesReadOnlyAgent(armed, paused) {
+  const args=armed?.ProgramArguments;
+  return Array.isArray(args) && args.length===4 && args[2]==='run' && args[3]==='--arm' &&
+    !args.slice(0,3).includes('--arm') && isDeepStrictEqual({...armed,ProgramArguments:args.slice(0,3)},paused);
+}
+
+// Never accept a path from a scan marker or use the armed agent as a fallback.
+export function readOnlyAgent(runtime, installed) {
+  const file=path.join(runtime,'reception-v2-policy-readonly.plist');
+  const read=filename=>{
+    const stat=fs.lstatSync(filename);
+    if(!stat.isFile() || stat.nlink!==1 || fs.realpathSync(filename)!==filename)throw Error('invalid_agent_file');
+    const result=spawnSync('/usr/bin/plutil',['-convert','json','-o','-',filename],{encoding:'utf8'});
+    if(result.status!==0)throw Error('invalid_agent_file');
+    return JSON.parse(result.stdout);
+  };
+  if(!matchesReadOnlyAgent(read(installed),read(file)))throw Error('unexpected_readonly_agent');
+  return file;
+}
+
+export function authorizeScan({accountId,health,loaded,registering=false,readOnly=false,now=Date.now()}) {
+  if(registering)return !readOnly && loaded===false && health===null;
+  if (!accountId || !loaded || health?.account_id!==accountId || health.armed !== (readOnly ? false : true) ||
+      health.error!=='auth_required' || typeof health.running!=='boolean' || health.send_state==='stopped' ||
+      (!health.running && health.send_state!=='idle')) return false;
+  // A failed initial login releases the browser lock before writing this sample.
+  if (![health.started_at_utc,health.last_tick_at_utc,health.recorded_at_utc].every(v=>typeof v==='string')) return false;
+  const tick=Date.parse(health.last_tick_at_utc);
+  return Date.parse(health.started_at_utc)<=tick && tick===Date.parse(health.recorded_at_utc) &&
+    now>=tick && now-tick<60_000;
 }
 
 export function scanDir(runtime) {
@@ -41,6 +67,7 @@ export function scanDir(runtime) {
 const label={
   not_required:'未确认需要扫码，未中断该号',preparing:'正在准备扫码',waiting:'请用小红书 App 扫码，在手机上确认',refreshing:'正在更新二维码',
   verifying:'已收到登录，正在核对私信',recovered:'连续两次读取私信成功，接待已就绪',
+  read_only_recovered:'已登录，连续两次读取私信成功，自动回复仍暂停',
   unverified:'还没确认能读取私信',expired:'扫码已结束，旧码已撤下',blocked:'这次登录未完成',
 };
 function save(file,bytes) {
@@ -75,7 +102,7 @@ export function scanState(dir,name) {
   const {phase,at,pid}=state;
   const live=readLockOwner(dir);
   const age=Date.now()-Date.parse(at);
-  if (!Number.isFinite(age) || age<0 || age>ttl+90_000 || (phase==='recovered' && age>15_000))
+  if (!Number.isFinite(age) || age<0 || age>ttl+90_000 || (['recovered','read_only_recovered'].includes(phase) && age>15_000))
     return {name,phase:'expired'};
   if(['waiting','preparing','refreshing','verifying'].includes(phase) &&
     (!live || live.pid!==pid || age<0 || !(age<ttl+90_000)))return {name,phase:'expired'};
@@ -160,16 +187,16 @@ export async function openScanLogin({profileDir,accountName,signal,publish}) {
 }
 
 // A separate process can restore the original service if the browser worker dies.
-export function guardLogin(dir,slot) {
+export function guardLogin(dir,slot,readOnly=false) {
   const owner=readLockOwner(dir);
   if(owner?.pid!==process.pid)throw Error('missing_login_owner');
-  const child=spawn(process.execPath,[fileURLToPath(import.meta.url),slot,'--watch',owner.nonce],
+  const child=spawn(process.execPath,[fileURLToPath(import.meta.url),slot,'--watch',owner.nonce,readOnly?'read_only':'armed'],
     {cwd:root,stdio:'ignore',detached:true});
   child.unref();
   return owner.nonce;
 }
 
-async function watchLogin(dir,slot,nonce,plist){
+async function watchLogin(dir,slot,nonce,plist,mode){
   const {name,suffix}=scanSlot(slot);
   const deadline=Date.now()+ttl+180_000;
   while(Date.now()<deadline && readLockOwner(dir))await sleep(2000);
@@ -182,11 +209,13 @@ async function watchLogin(dir,slot,nonce,plist){
     if(!fs.existsSync(marker))return;
     const pending=JSON.parse(fs.readFileSync(marker,'utf8'));
     const label='com.chatcut.reception-v2'+suffix;
-    if(pending.nonce!==nonce || pending.label!==label || !pending.loaded ||
+    if(!['armed','read_only'].includes(mode) || pending.mode!==mode ||
+        pending.nonce!==nonce || pending.label!==label || !pending.loaded ||
         plist!==path.join(os.homedir(),'Library/LaunchAgents',label+'.plist'))return;
     const domain='gui/'+process.getuid();
     const launch=(...args)=>spawnSync('/bin/launchctl',args,{stdio:'ignore',timeout:10000}).status===0;
-    if(!launch('print',domain+'/'+label) && !launch('bootstrap',domain,plist)){
+    const resumeFile=mode==='read_only' ? readOnlyAgent(path.dirname(dir),plist) : plist;
+    if(!launch('print',domain+'/'+label) && !launch('bootstrap',domain,resumeFile)){
       makePublisher(dir,name)('blocked',null,{reason:'service_restore_failed'});
       return;
     }
@@ -204,7 +233,7 @@ async function run(){
   const filename='com.chatcut.reception-v2'+suffix+'.plist';
   const installed=path.join(os.homedir(),'Library/LaunchAgents',filename);
   const plist=fs.existsSync(installed)?installed:path.join(runtime,filename);
-  if(option==='--watch')return watchLogin(folder,slot,process.argv[4],plist);
+  if(option==='--watch')return watchLogin(folder,slot,process.argv[4],plist,process.argv[5]);
   const startingAt=Date.now();
   let launched=false;
   if(!readLockOwner(folder)){

@@ -7,7 +7,7 @@ import {authorizeScan, makePublisher, scanState, readScanPage, scanSlot} from '.
 import {acquireRuntimeLock} from '../runtime.mjs';
 
 const now=Date.now();
-const bad={account_id:'A',armed:true, error:'auth_required',recorded_at_utc:new Date(now).toISOString()};
+const bad={account_id:'A',armed:true,running:true,send_state:'idle',started_at_utc:new Date(now-100).toISOString(),last_tick_at_utc:new Date(now).toISOString(), error:'auth_required',recorded_at_utc:new Date(now).toISOString()};
 test('only a current confirmed authentication failure permits taking over a bound slot',()=>{
   const check=(h,loaded=true)=>authorizeScan({accountId:'A',health:h,loaded,now});
   assert.equal(check(bad),true);
@@ -61,4 +61,55 @@ test('stale success cannot answer a new request and unread-title mismatch is rej
   assert.equal(scanState(dir,'甲').phase,'expired');
   await assert.rejects(()=>readScanPage({url:()=> 'https://sxt.xiaohongshu.com/im/multiCustomerService',
     title:async()=> '乙-[您有新消息待回复]'},'甲'),/mismatch/);
+});
+
+test('a paused account only permits QR on a fresh matching failure in read-only mode',()=>{
+  const paused={...bad,armed:false,running:true};
+  const check=(health,overrides={})=>authorizeScan({accountId:'A',health,loaded:true,now,readOnly:true,...overrides});
+  assert.equal(check(paused),true);
+  for(const changes of [{error:null},{armed:true},{running:false,send_state:'stopped'},{account_id:'B'},{recorded_at_utc:new Date(now-61000).toISOString()}])
+    assert.equal(check({...paused,...changes}),false);
+  assert.equal(check(paused,{loaded:false}),false);
+  assert.equal(check(paused,{readOnly:false}),false);
+});
+
+test('a protected restart preserves all launch settings except the send switch',async()=>{
+  const {matchesReadOnlyAgent}=await import('../scan-login.mjs');
+  const armed={Label:'example',ProgramArguments:['node','main.mjs','run','--arm'],EnvironmentVariables:{account:'a'}};
+  const paused={...armed,ProgramArguments:armed.ProgramArguments.slice(0,3)};
+  assert.equal(matchesReadOnlyAgent(armed,paused),true);
+  for(const patch of [{Label:'wrong'},{ProgramArguments:armed.ProgramArguments},
+      {ProgramArguments:['node','other','run']},{EnvironmentVariables:{account:'b'}},{Other:true}])
+    assert.equal(matchesReadOnlyAgent(armed,{...paused,...patch}),false);
+  assert.equal(matchesReadOnlyAgent(paused,paused),false);
+});
+
+test('a fresh sign-in failure on browser startup is actionable even after the runtime releases its lock',async t=>{
+  const {createRuntime,readHealth}=await import('../runtime.mjs');
+  const dir=fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(),'scan-auth-start-')));
+  t.after(()=>fs.rmSync(dir,{recursive:true,force:true}));
+  for(const armed of [false,true]){
+    const worker=createRuntime({runtimeDir:dir,accountId:'A',armed,deps:{
+      launchBrowser:async()=>{throw Error('auth_required');}, closeBrowser:async()=>{}
+    }});
+    await assert.rejects(()=>worker.start(),/auth_required/);
+    const health=readHealth(dir);
+    assert.equal(health.running,false);
+    const check=(changes)=>authorizeScan({accountId:'A',health:{...health,...changes},loaded:true,readOnly:!armed});
+    assert.equal(check({}),true);
+    assert.equal(check({last_tick_at_utc:new Date(0).toISOString()}),false);
+    assert.equal(check({send_state:'stopped'}),false);
+  }
+});
+
+test('a protected QR recovery never promises automatic replies and expires like a regular recovery',t=>{
+  const dir=fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(),'scan-protected-')));
+  t.after(()=>fs.rmSync(dir,{recursive:true,force:true}));
+  makePublisher(dir,'测试号')('read_only_recovered');
+  assert.equal(scanState(dir,'测试号').phase,'read_only_recovered');
+  const html=fs.readFileSync(path.join(dir,'login.html'),'utf8');
+  assert.match(html,/自动回复仍暂停/);
+  assert.doesNotMatch(html,/接待已就绪|<img/);
+  fs.writeFileSync(path.join(dir,'status.json'),JSON.stringify({name:'测试号',phase:'read_only_recovered',at:new Date(Date.now()-20000).toISOString()}));
+  assert.equal(scanState(dir,'测试号').phase,'expired');
 });

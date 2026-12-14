@@ -85,3 +85,16 @@ test('dedicated secondary launcher resumes after an interrupted first installati
  await assert.rejects(()=>reloginReception({...failure.deps,installOnLogin:true}),/no_login/);
  assert.deepEqual(failure.calls,['released','login']);
 });
+
+test('a read-only login can recover only as read-only and never proves send readiness',async()=>{
+  const {healthyReceptionPair,healthyReadOnlyPair}=await import('../relogin-service.mjs');
+  const at=Date.parse('2026-12-14T01:00:00Z');
+  const sample=n=>({account_id:'abc',started_at_utc:new Date(at).toISOString(),armed:false,
+    running:true,send_state:'read_only',error:null,last_tick_at_utc:new Date(at+n).toISOString(),
+    last_successful_sidebar_read_at:new Date(at+n).toISOString()});
+  const a=sample(500), b=sample(5500);
+  assert.equal(healthyReadOnlyPair(a,b,'abc',at),true);
+  assert.equal(healthyReceptionPair(a,b,'abc',at),false);
+  for(const bad of [a,{...b,armed:true},{...b,send_state:'idle'},{...b,account_id:'b'},{...b,error:'auth_required'}])
+    assert.equal(healthyReadOnlyPair(a,bad,'abc',at),false);
+});

@@ -4,8 +4,8 @@ import path from 'node:path';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { pathToFileURL } from 'node:url';
 import { DEFAULT_ACCOUNT_ID, DEFAULT_RUNTIME_DIR, loadAccountConfig } from './account-config.mjs';
-import { healthyReceptionPair } from './relogin-service.mjs';
-import { readHealth } from './runtime.mjs';
+import { healthyReadOnlyPair, healthyReceptionPair } from './relogin-service.mjs';
+import { readHealth, readLockOwner } from './runtime.mjs';
 
 const accountNames = new Map([
   [DEFAULT_RUNTIME_DIR, '运去哪海外仓'],
@@ -46,30 +46,42 @@ function conflict(slot, slots) {
   return null;
 }
 
-function fresh(sample, at) {
-  return ['last_tick_at_utc', 'last_successful_sidebar_read_at'].every(key => {
-    if (typeof sample[key] !== 'string') return false;
-    const age = at - Date.parse(sample[key]);
-    return age >= 0 && age <= freshnessMs;
-  });
+function fresh(value, at) {
+  if (typeof value !== 'string') return false;
+  const age = at - Date.parse(value);
+  return age >= 0 && age <= freshnessMs;
 }
 
-function checkPair(slot, first, second, firstAt, secondAt) {
-  const row = {name:slot.name, status:'unverified', lastReadAt:null};
+function checkPair(slot, previous, firstAt, secondAt) {
+  const first = previous?.health, second = slot.health;
+  const row = {name:slot.name, status:'unverified', login:'unverified', lastReadAt:null};
   if (slot.conflict) return {...row, status:slot.conflict};
   if ([first, second].some(sample => sample && sample.account_id !== slot.accountId)) {
     return {...row, status:'account_mismatch'};
   }
   const lastRead = second?.last_successful_sidebar_read_at;
   if (typeof lastRead === 'string' && Date.parse(lastRead) <= secondAt) row.lastReadAt = new Date(lastRead).toISOString();
-  if (second?.error === 'auth_required') return {...row, status:'auth_required'};
+  if (second?.error === 'auth_required' && fresh(second.last_tick_at_utc, secondAt)) {
+    return {...row, login:'auth_required', status:'auth_required'};
+  }
   if (!first || !second) return row;
-  if (second.armed !== true) return {...row, status:'not_armed'};
-  if (first.armed !== true || first.started_at_utc !== second.started_at_utc) return row;
-  if (!fresh(first, firstAt) || !fresh(second, secondAt) ||
-      Date.parse(second.last_tick_at_utc) <= firstAt || Date.parse(second.last_successful_sidebar_read_at) <= firstAt ||
-      !healthyReceptionPair(first, second, slot.accountId, firstAt - freshnessMs)) return row;
-  return {...row, status:'ready', firstReadAt:new Date(first.last_successful_sidebar_read_at).toISOString(),
+  if (second.armed === false) row.status = 'not_armed';
+
+  // A protected, read-only session can still prove access to this account's inbox.
+  const owner = slot.owner;
+  if (!owner?.nonce || owner.nonce !== previous.owner?.nonce || owner.pid !== previous.owner.pid ||
+      owner.processIdentity !== previous.owner.processIdentity || owner.startedAt !== previous.owner.startedAt ||
+      !fresh(first.last_tick_at_utc,firstAt) || !fresh(second.last_tick_at_utc,secondAt) ||
+      !fresh(first.last_successful_sidebar_read_at,firstAt) || !fresh(lastRead,secondAt) ||
+      Date.parse(second.last_tick_at_utc) <= firstAt || Date.parse(lastRead) <= firstAt ||
+      typeof owner.startedAt !== 'string' || typeof first.started_at_utc !== 'string' ||
+      !(Date.parse(owner.startedAt) <= Date.parse(first.started_at_utc))) return row;
+
+  const since = Math.max(firstAt - freshnessMs, Date.parse(first.started_at_utc));
+  const ready = healthyReceptionPair(first,second,slot.accountId,since);
+  if (!ready && !healthyReadOnlyPair(first,second,slot.accountId,since)) return row;
+  return {...row, status:ready ? 'ready' : 'not_armed', login:'verified',
+    firstReadAt:new Date(first.last_successful_sidebar_read_at).toISOString(),
     firstTickAt:new Date(first.last_tick_at_utc).toISOString(), lastTickAt:new Date(second.last_tick_at_utc).toISOString()};
 }
 
@@ -77,6 +89,7 @@ function observe(dirs, cwd) {
   const slots = dirs.map((dir, index) => resolveSlot(cwd, dir, index));
   for (const slot of slots) {
     slot.conflict = conflict(slot, slots);
+    slot.owner = slot.conflict ? null : readLockOwner(slot.runtime);
     slot.health = slot.conflict ? null : readHealth(slot.runtime);
   }
   return slots;
@@ -90,11 +103,12 @@ export async function checkShift(dirs, {cwd = process.cwd(), now = Date.now, wai
   const second = observe(dirs, root);
   const secondAt = now();
   const accounts = second.map((slot, i) => {
-    const previous = first[i].runtime === slot.runtime ? first[i].health : null;
-    return checkPair(slot, previous, slot.health, firstAt, secondAt);
+    const previous = first[i].runtime === slot.runtime ? first[i] : null;
+    return checkPair(slot, previous, firstAt, secondAt);
   });
   return {
     checkedAt:new Date(secondAt).toISOString(),
+    loggedIn:accounts.filter(row => row.login === 'verified').length,
     ready:accounts.filter(row => row.status === 'ready').length,
     total:accounts.length,
     accounts,

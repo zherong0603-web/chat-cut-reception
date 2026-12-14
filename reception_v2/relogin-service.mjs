@@ -7,7 +7,7 @@ import { DEFAULT_ACCOUNT_ID, loadAccountConfig, assertAccountIsolation } from '.
 import { readSidebar } from './sidebar.mjs';
 import { openBrowser, openInteractiveLogin } from './browser.mjs';
 import { acquireRuntimeLock, readHealth, readLockOwner } from './runtime.mjs';
-import { authorizeScan, guardLogin, makePublisher, openScanLogin, scanDir, scanSlot } from './scan-login.mjs';
+import { authorizeScan, readOnlyAgent, guardLogin, makePublisher, openScanLogin, scanDir, scanSlot } from './scan-login.mjs';
 import { REPLY_WINDOW_DESCRIPTION } from './reply-schedule.mjs';
 
 export async function reloginReception({account, service, login = openInteractiveLogin, signal, installOnLogin = false}) {
@@ -27,7 +27,16 @@ export async function reloginReception({account, service, login = openInteractiv
 }
 
 export function healthyReceptionPair(first, second, accountId, resumedAtMs) {
-  const healthy = value => value?.running === true && value.armed === true && value.error === null && value.account_id === accountId
+  return first?.armed === true && second?.armed === true && healthySidebarPair(first, second, accountId, resumedAtMs);
+}
+
+export function healthyReadOnlyPair(first, second, accountId, resumedAtMs) {
+  return [first,second].every(s=>s?.armed===false && s.send_state==='read_only') &&
+    healthySidebarPair(first, second, accountId, resumedAtMs);
+}
+
+function healthySidebarPair(first, second, accountId, resumedAtMs) {
+  const healthy = value => value?.running === true && value.error === null && value.account_id === accountId
     && Date.parse(value.last_successful_sidebar_read_at) >= resumedAtMs && Date.parse(value.last_tick_at_utc) >= resumedAtMs;
   return healthy(first) && healthy(second) && first.started_at_utc === second.started_at_utc
     && Date.parse(second.last_successful_sidebar_read_at) > Date.parse(first.last_successful_sidebar_read_at)
@@ -150,6 +159,13 @@ async function main() {
     if (path.join(root,expected.dir)!==runtimeDir || expected.name!==account.accountName ||
         'com.chatcut.reception-v2'+expected.suffix!==plist.Label) throw new Error('wrong_qr_slot');
   }
+  const activeFile = () => command('/bin/launchctl',['print',serviceName],false).stdout
+    ?.match(/^\s*path = (.+)$/m)?.[1]?.trim();
+  const loadedPath = isLoaded() ? activeFile() : null;
+  const readOnly = Boolean(!registering && loadedPath === path.join(runtimeDir,'reception-v2-policy-readonly.plist'));
+  if (readOnly) readOnlyAgent(runtimeDir,installed);
+  const originalMode = () => readOnly ? readOnlyAgent(runtimeDir,installed) : plistFile;
+  if (isLoaded() && loadedPath !== originalMode()) throw Error('unexpected_loaded_agent');
   const folder = scanDir(runtimeDir);
   const releaseLogin = acquireRuntimeLock(folder);
   const publish = qr ? makePublisher(folder,account.accountName) : ()=>{};
@@ -165,10 +181,11 @@ async function main() {
   const service = {
     isLoaded,
     stop: async () => {
+      if(activeFile()!==originalMode())throw Error('login_state_changed');
       if(qr) {
-        if(!authorizeScan({accountId:account.accountId,health:readHealth(runtimeDir),loaded:isLoaded()}))
+        if(!authorizeScan({accountId:account.accountId,health:readHealth(runtimeDir),readOnly,loaded:isLoaded()}))
           throw Error('login_state_changed');
-        fs.writeFileSync(marker,JSON.stringify({nonce,label:plist.Label,loaded:true}),{mode:0o600,flag:'wx'});
+        fs.writeFileSync(marker,JSON.stringify({nonce,label:plist.Label,loaded:true,mode:readOnly?'read_only':'armed'}),{mode:0o600,flag:'wx'});
       }
       command('/bin/launchctl', ['bootout', serviceName]);
     },
@@ -186,7 +203,7 @@ async function main() {
         plistFile = installed;
       }
       release?.(); release = null; resumedAtMs = Date.now();
-      if (!isLoaded()) command('/bin/launchctl', ['bootstrap', domain, plistFile]);
+      if (!isLoaded()) command('/bin/launchctl', ['bootstrap', domain, originalMode()]);
       if(qr && nonce && fs.existsSync(marker) && JSON.parse(fs.readFileSync(marker,'utf8')).nonce===nonce)
         fs.rmSync(marker,{force:true});
     },
@@ -202,7 +219,7 @@ async function main() {
           return age>=0 && age<15000;
         });
         if (owner?.nonce && owner.nonce === previousOwner && recent(previous) && recent(health) &&
-            Date.parse(health.started_at_utc)>=resumedAtMs && healthyReceptionPair(previous, health, account.accountId, resumedAtMs))
+            Date.parse(health.started_at_utc)>=resumedAtMs && (readOnly ? healthyReadOnlyPair : healthyReceptionPair)(previous, health, account.accountId, resumedAtMs))
           return {healthy:true,health,readings:[previous.last_successful_sidebar_read_at,health.last_successful_sidebar_read_at]};
         previousOwner = owner?.nonce;
         previous = health;
@@ -214,9 +231,9 @@ async function main() {
   if (!qr) console.log(`请在即将打开的专用浏览器中，扫码或用手机号登录“${account.accountName}”。请保留此窗口，完成后会自动检查接待。`);
   try {
     if (qr) {
-      nonce=guardLogin(folder,process.argv[qrIndex+1]);
+      nonce=guardLogin(folder,process.argv[qrIndex+1],readOnly);
       publish('preparing');
-      const eligible = () => authorizeScan({accountId:account.accountId,health:readHealth(runtimeDir),loaded:isLoaded(),registering});
+      const eligible = () => authorizeScan({accountId:account.accountId,health:readHealth(runtimeDir),readOnly,loaded:isLoaded(),registering});
       const deadline=Date.now()+25_000;
       while (!eligible()) {
         const h=readHealth(runtimeDir);
@@ -239,8 +256,9 @@ async function main() {
     } else {
       result = await reloginReception({account, service, login, signal: controller.signal, installOnLogin:Boolean(slot)});
     }
-    publish(result.healthy?'recovered':'unverified',null,{readings:result.readings});
-    if (result.healthy) console.log('重新登录成功，已确认接待程序连续读取消息。回复时段：'+REPLY_WINDOW_DESCRIPTION+'。');
+    publish(result.healthy ? (readOnly ? 'read_only_recovered' : 'recovered') : 'unverified',null,{readings:result.readings});
+    if (result.healthy && readOnly) console.log('已重新登录，连续两次读取私信成功。自动回复保持暂停。');
+    else if (result.healthy) console.log('重新登录成功，已确认接待程序连续读取消息。回复时段：'+REPLY_WINDOW_DESCRIPTION+'。');
     else if (!result.serviceResumed) console.log('登录已保存。原接待服务未启用，已保留原来的停止状态。');
     else { console.error('登录已保存，接待程序已恢复启动，但尚未验证连续读取成功。请把此结果告诉 Codex。'); process.exitCode = 2; }
   } catch (error) {

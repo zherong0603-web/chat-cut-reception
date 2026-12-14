@@ -4,6 +4,7 @@ import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
 import { DEFAULT_ACCOUNT_ID } from '../account-config.mjs';
+import { processStartIdentity } from '../runtime.mjs';
 import { checkShift } from '../shift-check.mjs';
 
 const slots = ['.runtime', '.runtime-yqn', '.runtime-yunquna'];
@@ -18,8 +19,11 @@ function fixture(t) {
   const configure = (index, options = {}) => write(index, 'account.local.json', {
     accountId: ids[index], accountName: names[index], runtimeDir: slots[index], channel:'text', ...options,
   });
+  const started = new Date(time - 60000).toISOString();
+  const owner = { pid:process.pid, processIdentity:processStartIdentity(), startedAt:started };
+  const lock = (index, nonce) => write(index, 'reception-v2.lock', {...owner, nonce});
   const sample = (index, changes = {}) => write(index, 'reception-v2-health.json', {
-    account_id:ids[index], running:true, armed:true, error:null,
+    account_id:ids[index], started_at_utc:started, running:true, armed:true, error:null,
     last_tick_at_utc:new Date(time - 200).toISOString(),
     last_successful_sidebar_read_at:new Date(time - 250).toISOString(),
     active_uid:'private-customer-data', ...changes,
@@ -27,6 +31,7 @@ function fixture(t) {
   for (const [index, slot] of slots.entries()) {
     fs.mkdirSync(path.join(cwd, slot));
     if (index) configure(index);
+    lock(index, 'test-owner-' + index);
     sample(index);
   }
   const run = (update, dirs = slots) => checkShift(dirs, { cwd, now:() => time, wait:async ms => {
@@ -34,7 +39,7 @@ function fixture(t) {
     time += ms;
     update();
   }});
-  return { cwd, configure, sample, run };
+  return { cwd, configure, sample, lock, run };
 }
 
 test('one shared sampling interval verifies all accounts and keeps customer data private', async t => {
@@ -157,4 +162,47 @@ test('malformed timestamps on one account cannot suppress other results', async 
     f.sample(2);
   });
   assert.deepEqual(report.accounts.map(row => row.status), ['unverified','ready','ready']);
+});
+
+test('read-only sessions retain verified login without counting as automatic reception', async t=>{
+  const f=fixture(t);
+  const observe=()=>{
+    f.sample(0);
+    for(const i of [1,2]) f.sample(i,{armed:false,send_state:'read_only'});
+  };
+  observe();
+  const result=await f.run(observe);
+  assert.equal(result.loggedIn,3);
+  assert.equal(result.ready,1);
+  assert.deepEqual(result.accounts.map(a=>a.status),['ready','not_armed','not_armed']);
+  assert.ok(result.accounts.every(a=>a.login==='verified' && a.firstReadAt < a.lastReadAt));
+  assert.ok(!JSON.stringify(result).includes('test-owner'));
+});
+
+test('a frozen read, changed process or sign-in challenge never verifies a paused account',async t=>{
+  const f=fixture(t);
+  const paused={armed:false,send_state:'read_only'};
+  slots.forEach((_,i)=>f.sample(i,paused));
+  const result=await f.run(()=>{
+    f.sample(0,{...paused,last_successful_sidebar_read_at:'2026-12-14T09:44:59.750Z'});
+    f.lock(1,'new-owner');
+    f.sample(1,paused);
+    f.sample(2,{...paused,error:'auth_required'});
+  });
+  assert.equal(result.loggedIn,0);
+  assert.equal(result.ready,0);
+  assert.deepEqual(result.accounts.map(a=>a.login),['unverified','unverified','auth_required']);
+});
+
+test('missing locks and stale login errors never trigger a fresh login or a verified read',async t=>{
+  const f=fixture(t);
+  const result=await f.run(()=>{
+    fs.unlinkSync(path.join(f.cwd,slots[0],'reception-v2.lock'));
+    f.sample(0);
+    f.sample(1,{error:'auth_required',last_tick_at_utc:'2026-12-13T09:44:59Z'});
+    f.sample(2,{running:false});
+  });
+  assert.equal(result.loggedIn,0);
+  assert.equal(result.ready,0);
+  assert.ok(result.accounts.every(a=>a.login==='unverified' && a.status!=='auth_required'));
 });
