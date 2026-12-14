@@ -2,7 +2,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { spawn, spawnSync } from 'node:child_process';
-import { loadAccountConfig } from './account-config.mjs';
+import { assertAccountIsolation, loadAccountConfig } from './account-config.mjs';
 import { openBrowser, openInteractiveLogin } from './browser.mjs';
 import { openDatabase } from './db.mjs';
 import { importLegacyUnknowns } from './legacy-blocklist.mjs';
@@ -50,6 +50,7 @@ const account=loadAccountConfig({cwd:process.cwd(),env:process.env});
 const replySchedule=createReplySchedule({overrideDates:['2026-11-02']});
 const runtime=account.runtimeDir,ACCOUNT_ID=account.accountId,ACCOUNT_NAME=account.accountName;
 const args=process.argv.slice(2),command=args[0]||'status';
+if (['run', 'login', 'stop'].includes(command)) assertAccountIsolation(account);
 function valueAfter(flag,fallback=null){const index=args.indexOf(flag);return index>=0&&args[index+1]?args[index+1]:fallback;}
 function facts(){const file=account.businessFactsPath;const value=JSON.parse(fs.readFileSync(file,'utf8'));return validateFacts({...value,account_name:ACCOUNT_NAME});}
 function safeRuntimeStatus(status){const sweep=status?.last_sweep;const {last_sweep,...base}=status||{};return{...base,last_sweep:sweep?{processed:sweep.processed??null,successfulRead:sweep.successfulRead===true,
@@ -82,9 +83,13 @@ if(command==='login'){
   const armed=args.includes('--arm');const profileDir=path.join(runtime,'isolated-browser-profile');const dbPath=path.join(runtime,'reception-v2.sqlite3');
   assertLegacyReceptionStopped();
   let lockRelease=null,store=null;try{lockRelease=acquireRuntimeLock(runtime);store=openDatabase(dbPath);importLegacyUnknowns(store,path.join(runtime,'reception.sqlite3'));}catch(error){lockRelease?.();throw error;}
-  const notifier=createNotifierStore(runtime,{db:store.db});const lifecycle={stopping:false};let browser=null;
-  const closeBrowserTransport=async()=>{if(browser){const current=browser;browser=null;await current.close();}};
-  const deps={launchBrowser:async()=>{browser=await openBrowser({profileDir,headless:true,accountId:ACCOUNT_ID,accountName:ACCOUNT_NAME,card:account.card,replySchedule});return browser;},
+  const notifier=createNotifierStore(runtime,{db:store.db,accountId:ACCOUNT_ID,accountName:ACCOUNT_NAME,card:account.card,personalCard:account.personalCard});const lifecycle={stopping:false};let browser=null, personalBrowser=null;
+  const closeBrowserTransport=async()=>{if(browser){const current=browser;browser=null;personalBrowser=null;await current.close();}};
+  const deps={launchBrowser:async()=>{
+      assertAccountIsolation(account);
+      browser=await openBrowser({profileDir,headless:true,accountId:ACCOUNT_ID,accountName:ACCOUNT_NAME,card:account.card,replySchedule});
+      personalBrowser=account.personalCard ? browser.withCard(account.personalCard) : null;
+      return browser;},
     closeBrowser:async()=>{await closeBrowserTransport();store.close();},closeBrowserTransport,recoverBrowserNavigation:async()=>browser?.recoverNavigation?.(),
     readSidebar:async options=>readSidebar(browser.page,{id:ACCOUNT_ID,name:ACCOUNT_NAME},options),isStopping:()=>lifecycle.stopping,orchestrator:null};
   let notifierPid=null;
@@ -92,8 +97,13 @@ if(command==='login'){
     try {
       const approvedFacts=facts();
       notifierPid=startNotifier();
-      const sender=createSender({store,browser:new Proxy({}, {get(_t,key){return (...args)=>browser[key](...args);}}),card:account.card,replySchedule});
-      deps.orchestrator=createOrchestrator({...deps,store,sender,deferReceipts:true,facts:approvedFacts,accountId:ACCOUNT_ID,card:account.card,replySchedule,composeReply,
+      const buildSender = (card, transport) => createSender({
+        store, accountId:ACCOUNT_ID, card, replySchedule,
+        browser:new Proxy({}, {get(_t,key){const active=transport();return typeof active?.[key]==='function' ? active[key].bind(active) : undefined;}}),
+      });
+      const sender = buildSender(account.card, () => browser);
+      const personalSender = account.personalCard ? buildSender(account.personalCard, () => personalBrowser) : null;
+      deps.orchestrator=createOrchestrator({...deps,store,sender,personalSender,personalCard:account.personalCard,deferReceipts:true,facts:approvedFacts,accountId:ACCOUNT_ID,card:account.card,replySchedule,composeReply,
         selectConversation:async uid=>{await browser.selectConversation({accountId:ACCOUNT_ID,conversationId:uid});return readConversation(browser.page,{accountId:ACCOUNT_ID,accountName:ACCOUNT_NAME},uid);},
         readActiveCustomerOpenings:async uid=>readConversation(browser.page,{accountId:ACCOUNT_ID,accountName:ACCOUNT_NAME},uid,{observationOnly:true}),
         readContacts:async scope=>readContacts(browser.page,scope),revealMaskedContacts:async scope=>revealMaskedContacts(browser.page,scope),notifier,now:Date.now});

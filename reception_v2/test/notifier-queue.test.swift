@@ -4,6 +4,7 @@ import Foundation
 struct NotifierQueueTest {
     static func main() {
         testDialoguePresentation()
+        testSecondaryAccountPresentation()
         let url = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: url) }
         do {
@@ -23,6 +24,25 @@ struct NotifierQueueTest {
         precondition(nextVisibleCard(cards, excluding: ["a"])?["noticeId"] as? String == "b")
         precondition(nextVisibleCard(cards, excluding: ["a", "b"]) == nil)
     }
+}
+
+private func testSecondaryAccountPresentation() {
+    let card: [String: Any] = [
+        "accountName": "测试副号", "fields": ["客户": "测试客户"],
+        "timeline": ["messages": [
+            ["role": "our", "text": "报价留资卡", "status": "confirmed", "kind": "card", "isAfterLatestCustomer": true],
+            ["role": "our", "text": "微信名片", "status": "uncertain", "kind": "card", "isAfterLatestCustomer": true],
+            ["role": "our", "text": "卡片", "status": "failed", "kind": "card"]
+        ]]
+    ]
+    let dialogue = receptionCardPresentation(card)
+    precondition(dialogue.customer.contains("测试副号") && dialogue.customer.contains("测试客户"))
+    precondition(dialogue.lines.map(\.text) == ["报价留资卡已发出", "微信名片：未确认发出", "卡片：发送失败"])
+    precondition(dialogue.completed == "发送报价留资卡")
+    let primary = receptionCardPresentation(["timeline": ["messages": [
+        ["role": "our", "text": "企业微信名片", "status": "confirmed", "kind": "card", "isAfterLatestCustomer": true]
+    ]]])
+    precondition(primary.lines.first?.text == "企业微信名片已发出" && primary.completed == "发送名片")
 }
 
 private func testDialoguePresentation() {

@@ -152,3 +152,159 @@ test('an explicit never-read login failure also suppresses false zero business t
   assert.match(renderDailyReport(report),/尚无成功读取记录/);
  }finally{db.close();}
 });
+
+test('night shift deduplicates returning visitors and attributes cross-midnight replies to the original opening', () => {
+  const {db, endMs: midnight} = fixture();
+  const accountId = 'a'.repeat(24);
+  const add = db.prepare('INSERT INTO events VALUES(?,?,?,?,?,?,?)');
+  const seven = midnight + 7 * 3600000;
+  function event(uid, id, type, at) {
+    add.run(accountId, uid, id, type, at, at, '{}');
+  }
+  try {
+    event('late', 'entry', 'NEW_VISITOR', midnight - 2000);
+    event('late', 'question', 'CUSTOMER_MESSAGE', midnight - 1000);
+    db.exec("INSERT INTO turn_inbound_events VALUES ('late-turn','question')");
+    db.prepare('INSERT INTO outbox VALUES(?,?,?,?,?,?,?,?,?,?)').run(
+      'reply','late-turn',accountId,'late','text','sent',JSON.stringify({verified:true,platformTimeMs:midnight+1000}),
+      new Date(midnight+500).toISOString(),midnight+1400,'reply');
+    event('1'.repeat(24), 'return', 'NEW_VISITOR', midnight);
+    event('late', 'follow-up', 'CUSTOMER_MESSAGE', midnight+5000);
+    event('new', 'entry-2', 'NEW_VISITOR', seven-1);
+    event('new', 'opening-2', 'CUSTOMER_MESSAGE', seven);
+    event('sunrise', 'entry-3', 'NEW_VISITOR', seven);
+    event('sunrise', 'opening-3', 'CUSTOMER_MESSAGE', seven+1);
+    event('day', 'day-entry', 'NEW_VISITOR', seven+2*3600000);
+    add.run('other','alien','entry-4','NEW_VISITOR',seven,seven,'{}');
+    const report = buildDailyReport(db,{accountId, date:'2026-11-10'});
+    assert.deepEqual(report.inbound,{events:3,customers:3});
+    assert.equal(report.replies.confirmed_after_open_customers,2);
+    assert.deepEqual(report.overnight.inbound,{events:2,customers:2});
+    assert.deepEqual(report.overnight.openings,{customers:0,messages:0,all_window_customers:1});
+    assert.deepEqual(report.morning.inbound,{events:1,customers:1});
+    assert.deepEqual(report.morning.openings,{customers:1,messages:1,all_window_customers:2});
+    assert.deepEqual(report.night_shift.inbound,{events:6,customers:5});
+    assert.deepEqual(report.night_shift.openings,{customers:5,messages:6,all_window_customers:6});
+    assert.equal(report.night_shift.replies.confirmed_after_open_customers,3);
+    assert.equal(report.night_shift.replies.within_3s_after_open_rate,3/5);
+    assert.equal(report.night_shift.leads.customers,1);
+    const markdown = renderDailyReport(report);
+    assert.match(markdown,/2026-11-10 18:00 至 2026-11-11 09:00/);
+    assert.match(markdown,/00:00 至 07:00/);
+    assert.match(markdown,/07:00 至 09:00/);
+    assert.match(markdown,/3\/5，60.0%/);
+  } finally { db.close(); }
+});
+
+test('missing collection evidence never labels empty windows as zero platform visitors', () => {
+  const {db} = fixture();
+  try {
+    const report = buildDailyReport(db,{accountId:'a'.repeat(24),date:'2026-11-20'});
+    const markdown = renderDailyReport(report);
+    assert.match(markdown,/无法核实/);
+    assert.doesNotMatch(markdown,/晚间进线：0 次，0 位客户/);
+  } finally { db.close(); }
+});
+
+test('self-reported WeCom additions and leads observed after handoff cannot inflate a shift', () => {
+  const {db, evening, endMs} = fixture();
+  const accountId = 'a'.repeat(24);
+  try {
+    const contact = db.prepare('INSERT INTO contacts VALUES(?,?,?,?,?,?)');
+    contact.run(accountId,'2'.repeat(24),'wecom_added','customer_message',1,evening+35000);
+    contact.run(accountId,'2'.repeat(24),'wechat','profile',1,endMs+9*3600000);
+    const report = buildDailyReport(db,{accountId,date:'2026-11-10'});
+    assert.equal(report.night_shift.leads.customers,1);
+    assert.equal(report.night_shift.leads.wecom_added_customers,1);
+    assert.equal(report.night_shift.leads.phone_or_wechat_customers,0);
+    assert.equal(report.night_shift.leads.sidebar_tag_only_customers,1);
+  } finally { db.close(); }
+});
+
+test('sidebar-only tags include older verified flags and newer unverified flags, never leads', () => {
+  const {db} = fixture();
+  try {
+    db.exec("UPDATE contacts SET verified=0 WHERE source='sidebar'");
+    const {night_shift:night} = buildDailyReport(db,{accountId:'a'.repeat(24),date:'2026-11-10'});
+    assert.equal(night.leads.customers,1);
+    assert.equal(night.leads.lead_submitted_customers,0);
+    assert.equal(night.leads.sidebar_tag_only_customers,1);
+  } finally { db.close(); }
+});
+
+test('night handoff keeps one actionable row per customer and private details in the owner-only files', async () => {
+  const { openDatabase } = await import('../db.mjs');
+  const { execFileSync } = await import('node:child_process');
+  const { default: fs } = await import('node:fs');
+  const { default: os } = await import('node:os');
+  const { default: path } = await import('node:path');
+  const { fileURLToPath } = await import('node:url');
+  const root = fileURLToPath(new URL('../../',import.meta.url));
+  const dir = fs.mkdtempSync(path.join(fs.realpathSync(os.tmpdir()), 'night-follow-up-'));
+  const start = Date.parse('2026-12-01T18:00:00+08:00');
+  const accountId = 'a'.repeat(24);
+  const dbPath = path.join(dir,'reception-v2.sqlite3');
+  const uid = number => number.toString(16).padStart(24,'0');
+  const config = path.join(dir,'account.json');
+  try {
+    fs.writeFileSync(config,JSON.stringify({accountId,accountName:'synthetic',runtimeDir:dir,
+      card:{title:'card',visibleName:'card',id:'x',csaAccountNo:'y',corpName:'z'}}));
+    fs.writeFileSync(path.join(dir,'reception-v2-health.json'),JSON.stringify({account_id:accountId,error:'auth_required'}));
+    const store = openDatabase(dbPath);
+    try {
+      function message(number,text,offset=1000) {
+        return store.ingestInbound({accountId, conversationId:uid(number), nickname:'私有昵称', text,
+          eventId:number+'-'+offset, platformTimeMs:start+offset, detectedAtMs:start+offset+100});
+      }
+      function lead(number) {
+        store.upsertContact({accountId,conversationId:uid(number),kind:'wechat',source:'profile',
+          value:'private_wechat',verified:true,observedAtMs:start+5000});
+      }
+      message(1,'美国一件代发报价'); lead(1);
+      message(1,'客服不回我',7*3600000);
+      message(2,'仓储多少钱'); lead(2);
+      lead(3);
+      message(4,'怎么联系');
+      message(5,'我们是做物流服务的，想合作'); lead(5);
+      message(6,'日本有仓吗'); lead(6);
+      message(7,'不用了'); lead(7);
+      message(8,'个人快递'); lead(8);
+      message(9,'多少钱',15*3600000);
+      for (const number of [10,11]) {
+        const {turnId} = message(number,'有仓吗');
+        const {intentId} = store.createIntent({turnId,kind:'text',content:'回复'});
+        store.markSending(intentId,start+1200);
+        store.markSent(intentId,{
+          verified:true,serverStatus:'confirmed',accountId,conversationId:uid(number),senderId:accountId,
+          receiverId:uid(10),direction:'OUTBOUND',nativeId:'id_'+accountId+'.'+uid(number)+'.native',
+          observedAtMs:start+1600,platformTimeMs:start+1500,type:'TEXT',content:'回复',
+        });
+      }
+    } finally { store.close(); }
+    const run = (...args) => execFileSync(process.execPath, args, {
+      cwd:root, env:{...process.env,XHS_ACCOUNT_CONFIG:config},encoding:'utf8',
+    });
+    const stdout = run('--import','data:text/javascript,Date.now=()=>'+(start+16*3600000),'reception_v2/scheduled-check.mjs','daily');
+    const {files,report} = JSON.parse(stdout);
+    const [markdown,json] = files.map(file => {
+      assert.equal(fs.statSync(file).mode & 0o777,0o600);
+      return fs.readFileSync(file,'utf8');
+    });
+    assert.deepEqual(report.follow_up,{customers:5,support_waiting:1,qualified:1,contact_only:1,unanswered:2});
+    const privateRows = JSON.parse(json).private_follow_up;
+    assert.deepEqual(privateRows.map(item => item.category),['support_waiting','unanswered','unanswered','qualified','contact_only']);
+    assert.ok(privateRows.every(item => item.action && item.priority));
+    assert.ok(markdown.includes(uid(1)));
+    assert.ok(markdown.includes(uid(2)));
+    assert.ok(!markdown.includes(uid(5)));
+    assert.ok(!markdown.includes(uid(10)), 'confirmed reply needs no manual follow-up');
+    assert.ok(markdown.includes(uid(11)), 'a receipt for another recipient cannot close a question');
+    assert.doesNotMatch(markdown+json,/private_wechat|私有昵称/);
+    const direct = run('reception_v2/daily-report.mjs','--db',dbPath,'--date','2026-12-01','--json');
+    assert.deepEqual(JSON.parse(direct).follow_up,report.follow_up);
+    for (const content of [stdout,direct]) {
+      assert.ok(!content.includes(uid(1)));
+      assert.doesNotMatch(content,/私有昵称|private_wechat|客服不回我|private_follow_up/);
+    }
+  } finally {fs.rmSync(dir,{recursive:true,force:true});}
+});

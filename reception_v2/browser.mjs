@@ -17,7 +17,8 @@ function nativeHistoryRequestScope(request,expectedUid=null){
 }
 
 export function nativeMessageBelongsToIntent(id, intent) {
-  const value = String(id || '');
+  if (typeof id !== 'string') return false;
+  const value = id;
   const prefixes = [`${intent.accountId}.${intent.conversationId}.`, `${intent.conversationId}.${intent.accountId}.`];
   return prefixes.some(prefix => value.startsWith(prefix) && value.length > prefix.length);
 }
@@ -30,6 +31,7 @@ function summarizeNativeHistory(messages, scope, url, receivedAtMs) {
   for (const row of messages) {
     const message = row?.sixin_message;
     if (message?.sender_id !== scope.accountId || message.receiver_id !== scope.conversationId ||
+        (message.direction != null && message.direction !== 'OUTBOUND') ||
         row.message_extension?.customer_user_id !== scope.conversationId ||
         typeof message.id !== 'string' || !nativeMessageBelongsToIntent(message.id, scope)) continue;
     const rawTime = message.created_at;
@@ -47,13 +49,27 @@ export function nativeMessageMatchesOutboundIntent(row, intent, startedAtMs, car
   const message = row?.sixin_message;
   if (!message || !nativeMessageBelongsToIntent(message.id, intent)) return false;
   if (message.sender_id !== intent.accountId || message.receiver_id !== intent.conversationId) return false;
+  if (message.direction != null && message.direction !== 'OUTBOUND') return false;
   if (row?.message_extension?.customer_user_id !== intent.conversationId) return false;
+  if (typeof message.content !== 'string' ||
+      !(typeof message.created_at === 'number' || (typeof message.created_at === 'string' && /^[0-9]+$/.test(message.created_at)))) return false;
+  if (message.message_type && message.type && message.message_type !== message.type) return false;
   const createdAt = Number(message.created_at), type = message.message_type || message.type;
-  if (!Number.isFinite(createdAt) || createdAt < startedAtMs) return false;
+  if (!Number.isSafeInteger(createdAt) || createdAt <= 0 || createdAt < startedAtMs) return false;
   if (intent.kind === 'card') {
     if (type !== 'CARD') return false;
     const content=String(message.content||'');
-    try{const value=JSON.parse(content);return value.contentType==='COMMERCIAL_BUSINESS_CARD'&&value.id===card.id&&value.csaAccountNo===card.csaAccountNo&&value.name===card.visibleName&&value.corpName===card.corpName;}catch{return false;}
+    if (!card || (intent.payload?.cardTitle && intent.payload.cardTitle !== card.title)) return false;
+    let value;
+    try { value = JSON.parse(content); } catch { return false; }
+    if (!value || value.id !== card.id) return false;
+    if (card.kind === 'lead') {
+      return value.contentType === 'LEAD_GENERATION_CARD' && value.cardType === '1' &&
+        value.title === card.title && value.objectId === card.objectId;
+    }
+    if (value.contentType !== 'COMMERCIAL_BUSINESS_CARD' || value.name !== card.visibleName) return false;
+    if (card.kind === 'personal') return value.cardType === 'ad_copy_wechat';
+    return value.csaAccountNo === card.csaAccountNo && value.corpName === card.corpName;
   }
   return type === 'TEXT' && String(message.content || '').trim() === String(intent.content || '').trim();
 }
@@ -63,8 +79,22 @@ export function activeConversationRootLocator(page, scope) {
   return page.locator('#walle-ad').filter({ has: exactActiveRow });
 }
 
+function cardTitleLocator(root, card) {
+  if (!card) throw new Error('card_not_enabled');
+  if (card.kind === 'lead') {
+    return root.locator('.chat-tool-wrap .card-box__title').filter({visible:true})
+      .and(root.getByText(card.title, {exact:true}));
+  }
+  if (card.kind === 'personal') {
+    return root.locator('.chat-tool-wrap .card-box__content-title').filter({visible:true,has:root.page().getByText(card.title,{exact:true})});
+  }
+  return root.locator('.chat-tool-wrap .card-box__content-title[title="' + card.title + '"]').filter({ visible: true });
+}
+
 export async function prepareWeComCardPanel(root, cardConfig = DEFAULT_CARD) {
-  const segments = root.locator('.chat-tool-wrap .d-segment-item').filter({ hasText: /^名片$/, visible: true });
+  if (!cardConfig) throw new Error('card_not_enabled');
+  const tab = cardConfig.kind === 'lead' ? /^留资卡$/ : /^名片$/;
+  const segments = root.locator('.chat-tool-wrap .d-segment-item').filter({ hasText: tab, visible: true });
   if (await segments.count() !== 1) {
     const existing = root.locator('.chat-tool-wrap .tabs-wrap .d-tabs-header').filter({ hasText: /^获客工具$/, visible: true });
     if (await existing.count() === 1) await existing.click({ timeout: 1500 });
@@ -77,7 +107,7 @@ export async function prepareWeComCardPanel(root, cardConfig = DEFAULT_CARD) {
   await segments.waitFor({ state: 'visible', timeout: 1500 });
   if (await segments.count() !== 1) throw new Error('unique_native_card_tab_required');
   await segments.click({ timeout: 1500 });
-  await root.locator('.chat-tool-wrap .card-box__content-title[title="' + cardConfig.title + '"]').filter({ visible: true }).waitFor({ state: 'visible', timeout: 2000 });
+  await cardTitleLocator(root, cardConfig).waitFor({ state: 'visible', timeout: 2000 });
 }
 
 function assertNativeSendAllowed({canSend=()=>true,replySchedule=null,sourcePlatformTimeMs=null,now=Date.now}){
@@ -85,16 +115,26 @@ function assertNativeSendAllowed({canSend=()=>true,replySchedule=null,sourcePlat
   assertReplySourceWindow(replySchedule,sourcePlatformTimeMs,now());
 }
 
-async function clickPreparedCardElement({ page, scope, cardConfig = DEFAULT_CARD, assertActive = async () => {}, canSend = () => true,replySchedule=null,sourcePlatformTimeMs=null,now=Date.now }) {
-  const root = activeConversationRootLocator(page, scope);
-  if (await root.count() !== 1) throw new Error('exact_active_conversation_root_required');
-  const title = root.locator('.chat-tool-wrap .card-box__content-title[title="' + cardConfig.title + '"]').filter({ visible: true });
+export async function verifiedCardButton(root, cardConfig) {
+  const title = cardTitleLocator(root, cardConfig);
   if (await title.count() !== 1) throw new Error('exact_native_wecom_card_required');
   const cardElement = title.locator('..').locator('..');
   if (await cardElement.count() !== 1) throw new Error('exact_native_wecom_card_required');
+  if (cardConfig.kind === 'personal' && !(await cardElement.innerText()).includes(cardConfig.maskedNumber))
+    throw new Error('personal_card_number_mismatch');
+  if (cardConfig.kind === 'lead' && !(await cardElement.innerText()).replace(/\s/g,'').includes('收集内容：微信号'))
+    throw new Error('lead_card_field_mismatch');
   await cardElement.hover({ timeout: 1000 });
   const button = cardElement.getByRole('button', { name: '发送', exact: true });
   if (await button.count() !== 1 || !(await button.isEnabled())) throw new Error('unique_enabled_card_send_required');
+  return button;
+}
+
+async function clickPreparedCardElement({ page, scope, cardConfig = DEFAULT_CARD, assertActive = async () => {}, canSend = () => true,replySchedule=null,sourcePlatformTimeMs=null,now=Date.now }) {
+  const root = activeConversationRootLocator(page, scope);
+  if (await root.count() !== 1) throw new Error('exact_active_conversation_root_required');
+  const button = await verifiedCardButton(root,cardConfig);
+  await assertActive(scope);
   assertNativeSendAllowed({canSend,replySchedule,sourcePlatformTimeMs,now});
   await button.click({ timeout: 1000 }); await assertActive(scope);
 }
@@ -113,11 +153,19 @@ export async function sendConfiguredWeComCard({ page, scope, cardConfig = DEFAUL
   return clickPreparedCardElement({page,scope,cardConfig,assertActive,canSend,replySchedule,sourcePlatformTimeMs,now});
 }
 
-export async function clickConfiguredTextSend({ page, scope, assertActive = async () => {}, canSend = () => true,replySchedule=null,sourcePlatformTimeMs=null,now=Date.now }) {
+export async function clickConfiguredTextSend({ page, scope, expectedText, assertActive = async () => {}, canSend = () => true,replySchedule=null,sourcePlatformTimeMs=null,now=Date.now }) {
   await assertActive(scope);const root=activeConversationRootLocator(page,scope);
   if(await root.count()!==1)throw new Error('exact_active_conversation_root_required');
   const button=root.locator('.reply-bottom-bar button').filter({visible:true});
   if(await button.count()!==1||!(await button.isEnabled()))throw new Error('unique_enabled_send_control_required');
+  assertNativeSendAllowed({canSend,replySchedule,sourcePlatformTimeMs,now});
+  const finalMode=await assertActive(scope);
+  if (finalMode && (finalMode.manual !== true || finalMode.inputReady !== true || finalMode.overlayVisible || finalMode.takeoverVisible))
+    throw new Error('manual_mode_required');
+  if (expectedText !== undefined) {
+    const input=root.locator('.reply-box-wrap textarea.reply-textarea').filter({visible:true});
+    if (!expectedText || await input.count() !== 1 || await input.inputValue() !== expectedText) throw new Error('draft_changed');
+  }
   assertNativeSendAllowed({canSend,replySchedule,sourcePlatformTimeMs,now});
   await button.click({timeout:1000});await assertActive(scope);
 }
@@ -152,11 +200,23 @@ export function createNativeReceiptReader({accountId,card=DEFAULT_CARD,nativeRec
       const nativeHistorySource=isActiveHistoryRead?'active_history_get':'page_history_response';
       for(const row of record.body.data.messages){
         if(!row||typeof row!=='object'||!row.sixin_message||typeof row.sixin_message!=='object')continue;
-        const message=row.sixin_message,nativeId='id_'+String(message.id),platformTimeMs=Number(message.created_at);
+        const message=row.sixin_message;
         if(!nativeMessageBelongsToIntent(message.id,intent))continue;
+        const nativeId='id_'+message.id;
+        if (typeof message.content !== 'string' || !['number','string'].includes(typeof message.created_at)) {
+          conflicting.add(nativeId);
+          continue;
+        }
+        const platformTimeMs=Number(message.created_at);
         if(expectedId&&nativeId!==expectedId)continue;
         const type=message.message_type||message.type;let identity=String(message.content||'').trim();
-        if(type==='CARD'){try{const value=JSON.parse(identity);identity=[value?.contentType,value?.id,value?.csaAccountNo,value?.name,value?.corpName];}catch{identity=['invalid_card'];}}
+        if (type === 'CARD') {
+          try {
+            const value = JSON.parse(identity);
+            identity = [value?.contentType, value?.id, value?.csaAccountNo, value?.name, value?.corpName,
+              value?.cardType, value?.title, value?.objectId];
+          } catch { identity = ['invalid_card']; }
+        }
         const signature=JSON.stringify([message.sender_id,message.receiver_id,row.message_extension?.customer_user_id,message.direction??null,type,platformTimeMs,identity]);
         if(signatures.has(nativeId)&&signatures.get(nativeId)!==signature)conflicting.add(nativeId);else signatures.set(nativeId,signature);
         if(!nativeMessageMatchesOutboundIntent(row,intent,startedAtMs,card)||platformTimeMs>record.receivedAtMs+1000)continue;
@@ -398,6 +458,12 @@ export async function openInteractiveLogin({ profileDir, accountName, visible = 
   }
 }
 
+export function verifiedDirectReply(snapshot, assistantOff) {
+  return assistantOff === true && snapshot.disabledSwitch === true && snapshot.nativePair === true
+    && snapshot.pageVisible === true && snapshot.scopeReady === true && snapshot.inputReady === true
+    && snapshot.overlayVisible === false && snapshot.takeoverVisible === false;
+}
+
 export async function openBrowser({ profileDir, headless = true, accountId, accountName, card: cardConfig = DEFAULT_CARD, replySchedule = null }) {
   const chromium = await loadChromium();
   fs.mkdirSync(profileDir, { recursive: true, mode: 0o700 });
@@ -422,20 +488,50 @@ export async function openBrowser({ profileDir, headless = true, accountId, acco
       if (nativeRecords.length > 100) nativeRecords.splice(0, nativeRecords.length - 100);
     } catch {}
   });
-  await waitForInbox(page, accountName);
+  try {
+    await waitForInbox(page, accountName);
+    const dismiss = page.locator('.ai-new-hand-modal:visible .d-modal-close:visible');
+    if (await dismiss.count() === 1) await dismiss.click({timeout:1500});
+  } catch (error) {
+    await context.close();
+    throw error;
+  }
 
-  const receiptReader=createNativeReceiptReader({accountId,card:cardConfig,nativeRecords,request:context.request,isActive:()=>!transport.crashed&&!transport.closed&&!page.isClosed()});
 
   let pendingText = null;
+  let assistantOffUntil = 0;
+  page.on('framenavigated', () => { assistantOffUntil = 0; });
   const canSend=()=>!replySchedule||replySchedule.isAllowed()===true;
   async function assertActive(scope) {
     const value = await browser.mode(scope);
+    if (!value.manual || !value.inputReady || value.overlayVisible || value.takeoverVisible) throw new Error('manual_mode_required');
     if (value.pageVisible === false) throw new Error('page_not_visible');
     if (!value.scopeReady) throw new Error('scope_not_ready');
     if (value.conversationId !== scope.conversationId) throw new Error('active_uid_changed_before_send');
     return value;
   }
 
+  function cardTransport(cardConfig) {
+    const reader = createNativeReceiptReader({accountId,card:cardConfig,nativeRecords,request:context.request,
+      isActive:()=>!transport.crashed && !transport.closed && !page.isClosed()});
+    const options = {page,cardConfig,assertActive,canSend,replySchedule};
+    return {
+      async prepareCard(scope,sourcePlatformTimeMs) {
+        await assertActive(scope);
+        const root = activeConversationRootLocator(page,scope);
+        if (await root.count() !== 1) throw new Error('exact_active_conversation_root_required');
+        assertNativeSendAllowed({canSend,replySchedule,sourcePlatformTimeMs});
+        await prepareWeComCardPanel(root,cardConfig);
+        await verifiedCardButton(root,cardConfig);
+        await assertActive(scope);
+      },
+      clickPreparedCard: (scope,sourcePlatformTimeMs) => clickPreparedWeComCard({...options,scope,sourcePlatformTimeMs}),
+      sendCard: (scope,sourcePlatformTimeMs) => sendConfiguredWeComCard({...options,scope,sourcePlatformTimeMs}),
+      peekReceipt:reader.peekReceipt,
+      readNativeHistory:reader.readNativeHistory,
+      waitForReceipt:reader.waitForReceipt,
+    };
+  }
   const browser = {
     page, context, nativeRecords,
     isTransportHealthy() { return !transport.crashed && !transport.closed && !page.isClosed(); },
@@ -457,7 +553,10 @@ export async function openBrowser({ profileDir, headless = true, accountId, acco
       await page.waitForTimeout(120);
       return selectVisibleConversation(page, scope, value => this.mode(value));
     },
-    async mode(scope) { return page.evaluate(({ accountId, conversationId }) => {
+    async mode(scope) {
+      if (scope.accountId !== accountId || !acceptsAccountTitle(await page.title(),accountName))
+        throw new Error('active_account_changed_before_send');
+      const snapshot = () => page.evaluate(({ accountId, conversationId }) => {
       const rendered = el => el?.checkVisibility ? el.checkVisibility({ checkOpacity: true, checkVisibilityCSS: true }) : Boolean(el?.getClientRects?.().length);
       const all = (root, selector) => Array.from(root.querySelectorAll(selector)).filter(rendered);
       const roots = all(document, '#walle-ad').filter(root => {
@@ -474,11 +573,39 @@ export async function openBrowser({ profileDir, headless = true, accountId, acco
           return el.matches('button') || (buttons.length === 1 && !buttons[0].disabled);
         } catch { return false; }
       });
+      const disabled = all(root,'.message-header .ai-button-wrapper:disabled');
+      const disabledSwitch = switches.length === 0 && disabled.length === 1 && (() => {
+        try {
+          const control = disabled[0].closest('[data-track-click]');
+          return JSON.parse(control.getAttribute('data-track-click')).attributes?.triggerKey === '人工转AI';
+        } catch { return false; }
+      })();
+      const ids = disabledSwitch ? all(root,'.im-msg-item[id]').map(el => el.id) : [];
+      const nativePair = ids.length > 0 && ids.every(id => id.startsWith('id_'+accountId+'.'+conversationId+'.')
+        || id.startsWith('id_'+conversationId+'.'+accountId+'.'));
       const inputReady = input.length === 1 && !input[0].disabled && !input[0].readOnly;
       return { pageVisible: document.visibilityState !== 'hidden', scopeReady: true, activeKey: active[0].getAttribute('data-key'),
         manual: !overlayVisible && !takeoverVisible && switches.length === 1 && inputReady,
-        inputReady, overlayVisible, takeoverVisible, accountId, conversationId };
-    }, { accountId: scope.accountId, conversationId: scope.conversationId }); },
+        disabledSwitch, nativePair, inputReady, overlayVisible, takeoverVisible, accountId, conversationId };
+    }, { accountId: scope.accountId, conversationId: scope.conversationId });
+      let result = await snapshot();
+      if (!verifiedDirectReply(result, true)) {
+        if (!result.disabledSwitch) assistantOffUntil = 0;
+        return result;
+      }
+      if (Date.now() >= assistantOffUntil) {
+        try {
+          const control = activeConversationRootLocator(page,scope).locator('.message-header .ai-button-wrapper:disabled:visible');
+          await control.hover({timeout:1200});
+          const hint = page.locator('.d-popover.d-popover-tooltip:visible').filter({hasText:/^暂未开启AI小助手-私信回复/});
+          await hint.waitFor({state:'visible', timeout:1200});
+          if (await hint.count() !== 1 || !acceptsAccountTitle(await page.title(),accountName)) return result;
+          result = await snapshot();
+          if (verifiedDirectReply(result,true)) assistantOffUntil = Date.now()+30_000;
+        } catch { return result; }
+      }
+      return {...result, manual:verifiedDirectReply(result, Date.now()<assistantOffUntil)};
+    },
     async clickTakeover(scope,sourcePlatformTimeMs) { assertNativeSendAllowed({canSend,replySchedule,sourcePlatformTimeMs});await page.evaluate(({ conversationId }) => {
       const rendered = el => el?.checkVisibility ? el.checkVisibility({ checkOpacity: true, checkVisibilityCSS: true }) : Boolean(el?.getClientRects?.().length);
       const rows = Array.from(document.querySelectorAll('.sx-contact-item.active')).filter(rendered)
@@ -496,14 +623,15 @@ export async function openBrowser({ profileDir, headless = true, accountId, acco
       if (await input.count() !== 1) throw new Error('unique_message_input_required');
       if (await input.inputValue() !== '') throw new Error('existing_operator_draft_preserved');
       assertNativeSendAllowed({canSend,replySchedule,sourcePlatformTimeMs});
-      await input.fill(text, { timeout: 1000 }); pendingText = text; await assertActive(scope); },
-    async clickTextSend(scope,sourcePlatformTimeMs) { return clickConfiguredTextSend({page,scope,assertActive,canSend,replySchedule,sourcePlatformTimeMs}); },
-    async prepareCard(scope,sourcePlatformTimeMs) { await assertActive(scope); const root=activeConversationRootLocator(page,scope); if(await root.count()!==1)throw new Error('exact_active_conversation_root_required'); assertNativeSendAllowed({canSend,replySchedule,sourcePlatformTimeMs});await prepareWeComCardPanel(root,cardConfig); await assertActive(scope); },
-    async clickPreparedCard(scope,sourcePlatformTimeMs) { return clickPreparedWeComCard({page,scope,cardConfig,assertActive,canSend,replySchedule,sourcePlatformTimeMs}); },
-    async sendCard(scope,sourcePlatformTimeMs) { return sendConfiguredWeComCard({ page, scope, cardConfig, assertActive, canSend,replySchedule,sourcePlatformTimeMs }); },
-    peekReceipt:receiptReader.peekReceipt,
-    readNativeHistory:receiptReader.readNativeHistory,
-    waitForReceipt:receiptReader.waitForReceipt,
+      await input.fill(text, { timeout: 1000 }); pendingText = {text,uid:scope.conversationId}; await assertActive(scope); },
+    async clickTextSend(scope,sourcePlatformTimeMs) {
+      const pending = pendingText;
+      pendingText = null;
+      if (!pending || pending.uid !== scope.conversationId) throw new Error('missing_pending_text');
+      return clickConfiguredTextSend({page,scope,expectedText:pending.text,assertActive,canSend,replySchedule,sourcePlatformTimeMs});
+    },
+    ...cardTransport(cardConfig),
+    withCard(otherCard) { return {...browser, ...cardTransport(otherCard)}; },
     async close() { await context.close(); },
   };
   return browser;

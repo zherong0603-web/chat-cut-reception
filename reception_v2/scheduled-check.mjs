@@ -1,11 +1,12 @@
 import fs from 'node:fs';
 import path from 'node:path';
-import { spawnSync } from 'node:child_process';
 import { DatabaseSync } from 'node:sqlite';
 import { createHash } from 'node:crypto';
 import { setTimeout as wait } from 'node:timers/promises';
 import { pathToFileURL } from 'node:url';
-import { loadAccountConfig } from './account-config.mjs';
+import { CARD_CLICK_ACK_TEXT } from './domain.mjs';
+import { verifyNativeHistory } from './sender.mjs';
+import { DEFAULT_ACCOUNT_ID, loadAccountConfig } from './account-config.mjs';
 import { buildDailyReport, previousShanghaiDate, renderDailyReport } from './daily-report.mjs';
 
 const route = (effort, reason) => ({ effort, reason });
@@ -14,11 +15,14 @@ const read = file => JSON.parse(fs.readFileSync(file, 'utf8'));
 
 export function dailyRoute(report, health, newValidationEvidence = false) {
   if (health === 'auth_required') return route(null, health);
-  if (report.leads.customers > report.inbound.customers || report.openings.customers > report.inbound.customers) {
+  const cohorts = [report, report.overnight, report.morning, report.night_shift].filter(Boolean);
+  if (cohorts.some(row => row.leads.customers > row.inbound.customers || row.openings.customers > row.inbound.customers)) {
     return route('high', 'cohort_counts_conflict');
   }
-  if (health !== 'healthy' || report.replies.failed || report.replies.uncertain || newValidationEvidence ||
-      report.data_availability.status === 'unavailable') return route('medium', 'daily_evidence_needs_review');
+  if (health !== 'healthy' || newValidationEvidence || cohorts.some(row =>
+    row.replies.failed || row.replies.uncertain || row.data_availability.status === 'unavailable')) {
+    return route('medium', 'daily_evidence_needs_review');
+  }
   return route(null, 'routine_daily_report');
 }
 
@@ -62,12 +66,6 @@ function save(file, content) {
   fs.renameSync(temporary, file);
 }
 
-function run(command, args) {
-  const result = spawnSync(command, args, { encoding: 'utf8', timeout: 20000 });
-  if (result.status !== 0) throw new Error(`scheduled_check_command_failed: ${args[0]}`);
-  return result.stdout;
-}
-
 function checkSample(file, accountId) {
   try {
     const sample = read(file);
@@ -78,7 +76,7 @@ function checkSample(file, accountId) {
   }
 }
 
-async function runDaily(runtimeDir, accountId, now, dryRun) {
+async function runDaily({runtimeDir, accountId, businessFactsPath}, now, dryRun) {
   const today = localIso(now).slice(0, 10);
   if (!dryRun) {
     const marker = path.join(runtimeDir, `reception-daily-run-${today}.started`);
@@ -92,7 +90,7 @@ async function runDaily(runtimeDir, accountId, now, dryRun) {
   let first = checkSample(healthFile, accountId);
   let second = first;
   const fields = ['last_tick_at_utc', 'last_successful_sidebar_read_at'];
-  const fresh = sample => sample.error === null && fields.every(key =>
+  const fresh = sample => sample.running === true && sample.error === null && fields.every(key =>
     Math.abs(Date.now() - Date.parse(sample[key])) < 90000);
   const advancing = () => fresh(first) && fresh(second) &&
     fields.every(key => Date.parse(second[key]) > Date.parse(first[key]));
@@ -107,26 +105,26 @@ async function runDaily(runtimeDir, accountId, now, dryRun) {
   const db = new DatabaseSync(path.join(runtimeDir, 'reception-v2.sqlite3'), { readOnly: true });
   let report;
   try {
-    report = buildDailyReport(db, { accountId, date, health: second });
+    report = buildDailyReport(db, { accountId, date, health: second, facts:read(businessFactsPath), includePrivate:!dryRun });
   } finally {
     db.close();
   }
   const base = path.join(runtimeDir, `reception-v2-daily-report-${date}`);
   const files = [base + '.md', base + '.json'];
   const previous = fs.existsSync(files[1]) ? read(files[1]) : null;
-  const available = report.data_availability.status;
-  const evidenceId = createHash('sha256').update(JSON.stringify({
-    health, available, inbound: report.inbound, openings: report.openings, leads: report.leads,
-    replies: report.replies, cardClicks: report.card_clicks,
-  })).digest('hex');
+  const cohorts = [report, report.overnight, report.morning, report.night_shift];
+  const metrics = cohorts.map(({ data_availability, inbound, openings, leads, replies, card_clicks }) => ({
+    available: data_availability.status, inbound, openings, leads, replies, card_clicks,
+  }));
+  const evidenceId = createHash('sha256').update(JSON.stringify({accountId, date, health, metrics, followUp: report.follow_up})).digest('hex');
   const reviewed = previous?.automated_review?.reviewed_evidence_id ?? null;
   const statusFile = path.join(runtimeDir, 'reception-v2-auth-login-status.json');
   const pending = fs.existsSync(statusFile) ? read(statusFile).pending_iteration : null;
   const latestCheck = Date.parse(pending?.latest_daily_check?.at ?? '');
   const evidenceChanged = previous?.automated_review?.evidence_id !== evidenceId;
-  const newValidationEvidence = Boolean(pending && report.openings.customers && (previous?.automated_review
+  const newValidationEvidence = Boolean(pending && report.night_shift.openings.customers && (previous?.automated_review
     ? evidenceChanged
-    : !Number.isFinite(latestCheck) || Date.parse(report.window_end_utc) > latestCheck));
+    : !Number.isFinite(latestCheck) || Date.parse(report.night_shift.window_end_utc) > latestCheck));
   const decision = health !== 'auth_required' && reviewed === evidenceId ? route(null, 'daily_review_already_complete') :
     dailyRoute(report, health, newValidationEvidence || (!evidenceChanged && previous?.automated_review?.pending_validation === true));
   const lastRead = second.last_successful_sidebar_read_at ?? null;
@@ -139,7 +137,8 @@ async function runDaily(runtimeDir, accountId, now, dryRun) {
     };
     save(files[1], JSON.stringify(report, null, 2) + '\n');
   }
-  return { ...decision, health, lastRead, report, files, evidenceId };
+  const { private_follow_up, ...summary } = report;
+  return { ...decision, health, lastRead, report:summary, files, evidenceId };
 }
 
 export function openingWindows(now) {
@@ -149,7 +148,7 @@ export function openingWindows(now) {
   const minute = 60000;
   const offset = now - midnight;
   if (offset >= 8 * hour + 25 * minute && offset < 12 * hour) {
-    return [[midnight - 6 * hour, midnight], [midnight + 7 * hour, midnight + 9 * hour]];
+    return [[midnight - 6 * hour, midnight], [midnight, midnight + 7 * hour], [midnight + 7 * hour, midnight + 9 * hour]];
   }
   if (offset >= 18 * hour + 25 * minute) {
     return [[midnight + 7 * hour, midnight + 9 * hour], [midnight + 18 * hour, midnight + 24 * hour]];
@@ -157,26 +156,109 @@ export function openingWindows(now) {
   return [];
 }
 
-function runOpenings(runtimeDir, now, evidenceTime = null) {
+export function readOpeningSamples(db, accountId, windows) {
+  if (!windows.length) return [];
+  const selected = windows.map(() => '(e.platform_time_ms >= ? AND e.platform_time_ms < ?)').join(' OR ');
+  const rows = db.prepare(`
+    SELECT e.platform_time_ms AS opened_at_ms, e.detected_at_ms, e.evidence_json AS opening_evidence,
+           e.conversation_id, o.state, o.content, o.submitted_at_ms, o.evidence_json AS send_evidence,
+           (SELECT MAX(json_extract(previous.evidence_json,'$.observedAtMs')) FROM outbox previous
+            WHERE previous.account_id=e.account_id AND previous.conversation_id=e.conversation_id
+              AND previous.turn_id<>t.turn_id AND previous.submitted_at_ms<e.platform_time_ms
+              AND json_extract(previous.evidence_json,'$.observedAtMs')>e.platform_time_ms AND previous.state='sent'
+              AND json_extract(previous.evidence_json,'$.verified')=1) AS prior_confirmation_ms
+    FROM events e
+    LEFT JOIN turns t ON t.account_id=e.account_id AND t.conversation_id=e.conversation_id
+      AND EXISTS (SELECT 1 FROM turn_inbound_events i WHERE i.turn_id=t.turn_id AND i.event_id=e.event_id)
+    LEFT JOIN outbox o ON o.intent_id=(
+      SELECT candidate.intent_id FROM outbox candidate
+      WHERE candidate.account_id=e.account_id AND candidate.conversation_id=e.conversation_id
+        AND candidate.turn_id=t.turn_id AND candidate.kind='text' AND candidate.content<>?
+        AND (candidate.submitted_at_ms IS NULL OR candidate.submitted_at_ms>=e.platform_time_ms)
+      ORDER BY candidate.submitted_at_ms IS NULL,candidate.submitted_at_ms,candidate.intent_id LIMIT 1)
+    WHERE e.account_id=? AND e.type='CUSTOMER_MESSAGE' AND (${selected})
+    ORDER BY e.platform_time_ms, e.event_id`).all(CARD_CLICK_ACK_TEXT, accountId, ...windows.flat());
+  return rows.map(row => {
+    const opened = row.opened_at_ms;
+    const observation = JSON.parse(row.opening_evidence || '{}');
+    const first = observation.first_native_observation_at_ms;
+    const observed = Number.isFinite(first) && first >= opened && first <= row.detected_at_ms &&
+      ['busy_conversation','processing_scope'].includes(observation.first_native_observation_source);
+    const receipt = JSON.parse(row.send_evidence || '{}');
+    const verified = row.state === 'sent' && receipt.verified === true && Number.isFinite(row.submitted_at_ms) &&
+      verifyNativeHistory({accountId, conversationId:row.conversation_id, kind:'text', content:row.content},
+        receipt, opened, row.submitted_at_ms);
+    const deltasMs = {
+      firstNativeObservation: observed ? first - opened : null,
+      persisted: row.detected_at_ms - opened,
+      platformSent: verified ? receipt.platformTimeMs - opened : null,
+      strictReceipt: verified ? receipt.observedAtMs - opened : null,
+    };
+    return {
+      openedAtUtc: new Date(opened).toISOString(),
+      observationSource: observed ? observation.first_native_observation_source : null,
+      state: row.state,
+      previousReceiptPendingAtOpening: row.prior_confirmation_ms !== null,
+      submittedBeforePreviousReceiptSettled: row.prior_confirmation_ms !== null && row.submitted_at_ms !== null &&
+        row.submitted_at_ms < row.prior_confirmation_ms,
+      receiptSource: verified ? receipt.nativeHistorySource ?? null : null,
+      deltasMs,
+      underTwoSeconds: Object.fromEntries(Object.entries(deltasMs).map(([k, v]) => [k, v === null ? null : timely(v)])),
+    };
+  });
+}
+
+function baselineSamples(file, accountId) {
+  if (!fs.existsSync(file)) return [];
+  const baseline = read(file);
+  if ((baseline.accountId ?? DEFAULT_ACCOUNT_ID) !== accountId) throw new Error('opening_baseline_account_mismatch');
+  return baseline.samples;
+}
+
+function runOpenings(runtimeDir, accountId, now, evidenceTime, dryRun) {
   const windows = openingWindows(evidenceTime ? Date.parse(evidenceTime) : now);
   if (!windows.length) return openingRoute([]);
   const folder = path.join(runtimeDir, 'opening-handoff-20261130');
-  const result = evidenceTime ? read(path.join(folder, 'natural-openings.json')) :
-    JSON.parse(run(process.execPath, [path.join(folder, 'check-natural-openings.mjs')]));
-  if (evidenceTime && result.verifiedAtUtc !== evidenceTime) throw new Error('opening_evidence_changed_before_ack');
+  const evidenceFile = path.join(folder, 'natural-openings.json');
+  const baseline = path.join(folder, 'last-reported-openings.json');
+  const previous = baselineSamples(baseline, accountId);
+  let result;
+  if (evidenceTime) {
+    result = read(evidenceFile);
+    // Earlier, only the original account could create this evidence.
+    if (result.verifiedAtUtc !== evidenceTime || (result.accountId ?? DEFAULT_ACCOUNT_ID) !== accountId) {
+      throw new Error('opening_evidence_changed_before_ack');
+    }
+  } else {
+    const deploymentFile = path.join(folder, 'fast-reader-acceptance-restore.json');
+    let deployedAt = null;
+    if (fs.existsSync(deploymentFile)) {
+      const deployment = read(deploymentFile);
+      deployedAt = deployment.after_health_samples?.[0]?.started_at_utc;
+      if (!deployment.ok || !Number.isFinite(Date.parse(deployedAt))) throw new Error('deployment_not_verified');
+    }
+    const db = new DatabaseSync(path.join(runtimeDir, 'reception-v2.sqlite3'), { readOnly:true });
+    try {
+      const samples = readOpeningSamples(db, accountId, windows).filter(row =>
+        !deployedAt || Date.parse(row.openedAtUtc) >= Date.parse(deployedAt));
+      result = {
+        accountId, verifiedAtUtc: new Date(now).toISOString(), deployedAt, samples,
+        overlapSamples: samples.filter(row => row.previousReceiptPendingAtOpening).length,
+      };
+    } finally {
+      db.close();
+    }
+    if (!dryRun) {
+      fs.mkdirSync(folder, { recursive:true, mode:0o700 });
+      save(evidenceFile, JSON.stringify(result, null, 2) + '\n');
+    }
+  }
   const time = localIso(evidenceTime ? Date.parse(evidenceTime) : now);
   const date = time.slice(0, 10);
   const samples = result.samples.filter(row => {
     const opened = Date.parse(row.openedAtUtc);
     return windows.some(([start, end]) => opened >= start && opened < end);
   });
-  const baseline = path.join(folder, 'last-reported-openings.json');
-  let previous = [];
-  try {
-    previous = read(baseline).samples;
-  } catch (error) {
-    if (error.code !== 'ENOENT') throw error;
-  }
   const tick = openingRoute(samples, previous);
   return { ...tick, samples, observedAt: result.verifiedAtUtc, date, windows, baseline,
     notify: tick.changed.length > 0 && (!previous.length || Boolean(tick.effort)),
@@ -184,20 +266,20 @@ function runOpenings(runtimeDir, now, evidenceTime = null) {
     monitorExpired: date >= '2026-12-03' && Number(time.slice(11, 13)) < 12 };
 }
 
-function acknowledgeOpenings(result) {
+function acknowledgeOpenings(result, accountId) {
   if (!result.baseline || !result.changed.length) return;
-  let prior = [];
-  if (fs.existsSync(result.baseline)) prior = read(result.baseline).samples;
+  const prior = baselineSamples(result.baseline, accountId);
   const changed = new Set(result.samples.map(row => row.openedAtUtc));
   const cutoff = Date.parse(result.date + 'T00:00:00+08:00') - 86400000;
   const retained = prior.filter(row => Date.parse(row.openedAtUtc) >= cutoff && !changed.has(row.openedAtUtc));
-  save(result.baseline, JSON.stringify({ samples: [...retained, ...result.samples] }, null, 2) + '\n');
+  save(result.baseline, JSON.stringify({ accountId, samples: [...retained, ...result.samples] }, null, 2) + '\n');
 }
 
 async function main() {
   const [kind, option, evidenceTime] = process.argv.slice(2);
   const dryRun = option === '--no-review';
-  const { runtimeDir, accountId } = loadAccountConfig();
+  const account = loadAccountConfig();
+  const { runtimeDir, accountId } = account;
   const now = Date.now();
   if (!['daily', 'openings'].includes(kind)) throw new Error('expected daily or openings');
   if (kind === 'daily' && option === '--ack') {
@@ -212,9 +294,9 @@ async function main() {
   if (option === '--ack' && !Number.isFinite(Date.parse(evidenceTime))) {
     throw new Error('expected openings --ack with an evidence timestamp');
   }
-  const result = kind === 'daily' ? await runDaily(runtimeDir, accountId, now, dryRun) :
-    runOpenings(runtimeDir, now, option === '--ack' ? evidenceTime : null);
-  if (!dryRun && (!result.effort || option === '--ack') && kind === 'openings') acknowledgeOpenings(result);
+  const result = kind === 'daily' ? await runDaily(account, now, dryRun) :
+    runOpenings(runtimeDir, accountId, now, option === '--ack' ? evidenceTime : null, dryRun);
+  if (!dryRun && (!result.effort || option === '--ack') && kind === 'openings') acknowledgeOpenings(result, accountId);
   const { baseline, ...output } = result;
   console.log(JSON.stringify(output));
 }

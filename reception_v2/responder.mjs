@@ -103,13 +103,14 @@ function requestAfterAdding(text) {
   return contactClauses(text).filter(part => !contactAddedPattern.test(part)).join('，');
 }
 
-export function composeReply({ customerText, facts, conversationId, avoidTexts = [], history = [], nickname = '', wecomAdded = false, wecomCardState = 'available' }) {
+export function composeReply({ customerText, facts, conversationId, avoidTexts = [], history = [], nickname = '', wecomAdded = false, wecomCardState = 'available',
+  channel = 'wecom', contactKnown = false, sidebarLeadOnly = false }) {
   validateFacts(facts);
   const original = String(customerText || '').trim();
   const text = wecomAdded ? requestAfterAdding(original) : original;
   const intent = classifyIntent({ customerText: text, facts, history, nickname });
   if (intent.kind === 'refusal') return { text: '', nextState: ConversationState.STOPPED, needsHuman: false, offerCard: false, intent };
-  if (intent.kind === 'contact_added') return { text: '好的，收到，您已经添加企业微信了，我让同事继续在企微里跟进。',
+  if (intent.kind === 'contact_added') return { text: '收到啦，有新问题也可以直接在这里问。',
     nextState: ConversationState.CONTACT_OBTAINED, needsHuman: false, offerCard: false, intent };
   if (intent.kind === 'peer_cooperation') return {
     text: '抱歉，同行、渠道、代理和资源合作我们都不接，感谢理解。', nextState: ConversationState.STOPPED, needsHuman: false, offerCard: false, intent,
@@ -133,7 +134,7 @@ export function composeReply({ customerText, facts, conversationId, avoidTexts =
   };
 
   const unique=(value,alternate)=>{const avoided=new Set(avoidTexts.map(item=>String(item).normalize('NFC').replace(/\s+/g,' ').trim()));return avoided.has(value)?alternate:value;};
-  const offerCard = !wecomAdded && wecomCardState === 'available';
+  const offerCard = channel !== 'text' && !contactKnown && !sidebarLeadOnly && !wecomAdded && wecomCardState === 'available';
   if (intent.kind === 'identity') return {
     text: unique('我是这边的智能接待，先帮您了解需求，复杂情况会交给同事继续跟您确认。','我是这边的智能接待，有复杂问题会转给同事继续跟进。'),
     nextState: ConversationState.CHATTING, needsHuman: false, offerCard, intent,
@@ -150,6 +151,15 @@ export function composeReply({ customerText, facts, conversationId, avoidTexts =
     nextState: wecomAdded ? ConversationState.CONTACT_OBTAINED : ConversationState.CHATTING, needsHuman: false, offerCard: false, intent,
   };
   const knownService = service && !unknownRegion && ['service', 'capability'].includes(intent.kind);
+  if ((channel !== 'wecom' && wecomAdded) || (!wecomAdded && (contactKnown || sidebarLeadOnly))) {
+    const answered = /^(?:好|好的|谢谢|收到|嗯)[！!。～~]*$/.test(text);
+    const serviceReply = intent.kind === 'price'
+      ? unique(`${warehouse}报价要看具体服务，您主要想了解仓储费还是一件代发的费用？`, '您可以直接在这里说下货品和大概件量，方便核价。')
+      : knownService ? `${region ? warehouse : '我们'}支持${service}，您可以在这里接着问。`
+      : unique('在的，您想了解哪项海外仓服务？', '可以直接在这里聊，您主要想了解哪个国家的仓库？');
+    return {text:answered || !text ? '' : serviceReply, offerCard:false, needsHuman:false, intent,
+      nextState:sidebarLeadOnly && !contactKnown && !wecomAdded ? ConversationState.CHATTING : ConversationState.CONTACT_OBTAINED};
+  }
   if (wecomAdded) {
     const question = intent.kind !== 'greeting' && !/^(?:收到|好的|谢谢|嗯|好)(?:啦|了|的|呀|哦|[吗么])?[？?]*$/.test(text) &&
       /[？?]|什么|如何|怎么|哪里|在哪|多久|几天|多少|能不能|是否|[吗么](?:$|[，。])/.test(original);
@@ -182,6 +192,19 @@ export function composeReply({ customerText, facts, conversationId, avoidTexts =
   const opening = intent.kind === 'price' && region ? `${warehouse}的费用要看您需要哪项服务。` :
     knownService ? `${region ? warehouse : '我们'}支持${service}。` :
     region && !unknownRegion && /有.{0,6}仓|海外仓|也有仓/.test(text) && intent.kind !== 'price' ? `有的，我们也做${region}海外仓。` : '';
+  if (channel !== 'wecom') {
+    let invitation;
+    if (channel === 'text') {
+      invitation = unique('方便的话留个微信或电话，顾问可以接着跟您聊。','您也可以留下方便联系的方式，便于沟通具体需求。');
+    } else if (wecomCardState === 'unconfirmed') {
+      invitation = '您在这里说下具体需求就好。';
+    } else if (channel === 'personal') {
+      invitation = unique('点开微信名片就能复制微信号，加上就能直接聊啦。','可以通过微信名片联系顾问，具体需求直接发过去就好。');
+    } else {
+      invitation = unique('您可以在「免费获得精准报价单」里填一下微信号，方便顾问跟您聊报价。','点开报价单留个微信就行，方便沟通具体费用。');
+    }
+    return {text:opening+invitation,nextState:ConversationState.WAITING_CONTACT,needsHuman:false,offerCard,intent};
+  }
   const invitation = wecomCardState === 'sent' ? [
     `您点刚才的企微名片就能联系到我们${topic ? `，跟顾问说想了解${topic}` : ''}。`,
     topic ? `刚才的企微名片可以直接联系顾问，发一句「${topic}」就行。` : '我在的，用前面那张企微名片就能联系到我们，没找到的话跟我说一声。',

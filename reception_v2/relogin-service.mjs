@@ -3,12 +3,13 @@ import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { spawnSync } from 'node:child_process';
-import { loadAccountConfig } from './account-config.mjs';
-import { openInteractiveLogin } from './browser.mjs';
+import { DEFAULT_ACCOUNT_ID, loadAccountConfig, assertAccountIsolation } from './account-config.mjs';
+import { readSidebar } from './sidebar.mjs';
+import { openBrowser, openInteractiveLogin } from './browser.mjs';
 import { acquireRuntimeLock, readHealth, readLockOwner } from './runtime.mjs';
 import { REPLY_WINDOW_DESCRIPTION } from './reply-schedule.mjs';
 
-export async function reloginReception({account, service, login = openInteractiveLogin, signal}) {
+export async function reloginReception({account, service, login = openInteractiveLogin, signal, installOnLogin = false}) {
   const wasLoaded = await service.isLoaded();
   let result;
   try {
@@ -18,8 +19,10 @@ export async function reloginReception({account, service, login = openInteractiv
   } finally {
     if (wasLoaded) await service.start();
   }
-  const verified = wasLoaded ? await service.verify() : {healthy: false};
-  return {loginSucceeded: true, accountTitle: result.accountTitle, serviceResumed: wasLoaded, ...verified};
+  if (installOnLogin && !wasLoaded) await service.start();
+  const resumed = wasLoaded || installOnLogin;
+  const verified = resumed ? await service.verify() : {healthy: false};
+  return {loginSucceeded: true, accountTitle: result.accountTitle, serviceResumed: resumed, ...verified};
 }
 
 export function healthyReceptionPair(first, second, accountId, resumedAtMs) {
@@ -43,16 +46,89 @@ function command(binary, args, required = true) {
 }
 const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
 
+export function nativeOwner(activeKey, ids) {
+  const customer = /^Total-([a-f0-9]{24})$/.exec(activeKey)?.[1];
+  if (!customer) throw new Error('active_customer_required');
+  const owners = new Set();
+  for (const id of ids) {
+    const pair = /^id_([a-f0-9]{24})\.([a-f0-9]{24})\..+$/.exec(id);
+    if (!pair) continue;
+    if (pair[1] === customer) owners.add(pair[2]);
+    else if (pair[2] === customer) owners.add(pair[1]);
+    else throw new Error('mixed_customer_history');
+  }
+  if (owners.size !== 1 || owners.has(customer)) throw new Error('unique_native_owner_required');
+  return [...owners][0];
+}
+
+async function registerTextAccount(root, account, configFile) {
+  const browser = await openBrowser({
+    profileDir:path.join(account.runtimeDir, 'isolated-browser-profile'),
+    accountName:account.accountName, card:null, headless:true, replySchedule:{isAllowed:()=>false},
+  });
+  let accountId;
+  try {
+    for (let index=0; index<2; index++) {
+      if (index) await sleep(5200);
+      const {rows} = await readSidebar(browser.page, {name:account.accountName});
+      const active = browser.page.locator('.sx-contact-item.active:visible');
+      if (index === 0 && await active.count() === 0) {
+        const known = rows.find(row => row.view === 'Total' && !row.needsReply);
+        if (!known) throw new Error('没有可用的历史对话，尚未绑定账号');
+        const target = browser.page.locator('.sx-contact-item[data-key="Total-'+known.uid+'"]:visible');
+        if (await target.count() !== 1) throw new Error('active_customer_required');
+        await target.click({timeout:1500});
+      }
+      const key = await active.getAttribute('data-key',{timeout:3000});
+      if (!rows.some(row => 'Total-' + row.uid === key)) throw new Error('active_customer_required');
+      await browser.page.locator('.im-msg-item:visible').first().waitFor({state:'visible',timeout:5000});
+      const ids = await browser.page.locator('.im-msg-item:visible').evaluateAll(items => items.map(e => e.id));
+      const owner = nativeOwner(key,ids);
+      if (index && accountId !== owner) throw new Error('account_changed');
+      accountId = owner;
+    }
+  } finally { await browser.close(); }
+  const sibling = path.join(root,'.runtime-yqn','account.local.json');
+  if (accountId === DEFAULT_ACCOUNT_ID ||
+      (fs.existsSync(sibling) && accountId === JSON.parse(fs.readFileSync(sibling,'utf8')).accountId))
+    throw new Error('duplicate_account');
+  const config = {accountName:account.accountName,accountId,runtimeDir:'.runtime-yunquna',channel:'text'};
+  const temp = configFile + '.' + process.pid;
+  fs.writeFileSync(temp,JSON.stringify(config,null,2),{mode:0o600,flag:'wx'});
+  try { fs.linkSync(temp,configFile); } finally { fs.unlinkSync(temp); }
+  account.accountId = accountId;
+}
+
 async function main() {
   const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
   process.chdir(root);
-  const plistFile = process.env.XHS_RECEPTION_PLIST || path.join(os.homedir(), 'Library/LaunchAgents/com.chatcut.reception-v2.plist');
+  let plistFile = process.env.XHS_RECEPTION_PLIST || path.join(os.homedir(), 'Library/LaunchAgents/com.chatcut.reception-v2.plist');
   const plist = JSON.parse(command('/usr/bin/plutil', ['-convert', 'json', '-o', '-', plistFile]).stdout);
-  if (plist.Label !== 'com.chatcut.reception-v2' || path.resolve(plist.WorkingDirectory || '') !== root
+  const slots = {
+    'com.chatcut.reception-v2.yqn': ['.runtime-yqn','运去哪（YQN）海外仓'],
+    'com.chatcut.reception-v2.yunquna': ['.runtime-yunquna','运去哪'],
+  };
+  const slot = Object.hasOwn(slots,plist.Label) ? slots[plist.Label] : null;
+  if ((!slot && plist.Label !== 'com.chatcut.reception-v2') || path.resolve(plist.WorkingDirectory || '') !== root
     || path.resolve(plist.ProgramArguments?.[1] || '') !== path.join(root, 'reception_v2/main.mjs')
     || !plist.ProgramArguments.includes('run') || !plist.ProgramArguments.includes('--arm')) throw new Error('unexpected_reception_launch_agent');
   for (const [key, value] of Object.entries(plist.EnvironmentVariables || {})) if (key.startsWith('XHS_')) process.env[key] = String(value);
-  const account = loadAccountConfig();
+  const runtimeDir = path.join(root,slot?.[0] || '.runtime');
+  const installed = path.join(os.homedir(), 'Library/LaunchAgents', plist.Label+'.plist');
+  const pending = path.join(runtimeDir, plist.Label+'.plist');
+  if (slot && plistFile !== installed && plistFile !== pending) throw new Error('wrong_login_launcher');
+  const configFile = path.join(runtimeDir,'account.local.json');
+  const registering = slot?.[0] === '.runtime-yunquna' && !fs.existsSync(configFile);
+  if (slot && plist.EnvironmentVariables?.XHS_ACCOUNT_CONFIG !== configFile) throw new Error('wrong_slot_config');
+  const account = registering ? {accountName:slot[1],runtimeDir} : loadAccountConfig({env:plist.EnvironmentVariables || {}});
+  if (account.runtimeDir !== runtimeDir || (slot && account.accountName !== slot[1]) ||
+      (!slot && account.accountId !== DEFAULT_ACCOUNT_ID)) throw new Error('wrong_login_slot');
+  if (!registering) assertAccountIsolation(account,{cwd:root,serviceName:plist.Label});
+  const profile = path.join(runtimeDir,'isolated-browser-profile');
+  if (fs.realpathSync(runtimeDir) !== runtimeDir || (fs.existsSync(profile) && fs.realpathSync(profile) !== profile))
+    throw new Error('isolated_profile_required');
+  const defaultDir = path.join(profile,'Default');
+  if (fs.existsSync(defaultDir) && fs.realpathSync(defaultDir) !== defaultDir) throw new Error('isolated_profile_required');
   const serviceName = `gui/${process.getuid()}/${plist.Label}`, domain = `gui/${process.getuid()}`;
   const isLoaded = () => command('/bin/launchctl', ['print', serviceName], false).status === 0;
   if (!process.argv.includes('--run')) {
@@ -75,6 +151,10 @@ async function main() {
       release = acquireRuntimeLock(account.runtimeDir);
     },
     start: async () => {
+      if (slot && plistFile === pending) {
+        fs.copyFileSync(pending,installed,fs.constants.COPYFILE_EXCL);
+        plistFile = installed;
+      }
       release?.(); release = null; resumedAtMs = Date.now();
       if (!isLoaded()) command('/bin/launchctl', ['bootstrap', domain, plistFile]);
     },
@@ -92,7 +172,17 @@ async function main() {
   };
   console.log(`请在即将打开的专用浏览器中，扫码或用手机号登录“${account.accountName}”。请保留此窗口，完成后会自动检查接待。`);
   try {
-    const result = await reloginReception({account, service, signal: controller.signal});
+    let result;
+    if (registering) {
+      if (isLoaded()) throw new Error('unconfigured_service_already_loaded');
+      await service.waitForStopped();
+      await openInteractiveLogin({profileDir:profile,accountName:account.accountName,visible:true,signal:controller.signal});
+      await registerTextAccount(root,account,configFile);
+      await service.start();
+      result = {serviceResumed:true,...await service.verify()};
+    } else {
+      result = await reloginReception({account, service, signal: controller.signal, installOnLogin:Boolean(slot)});
+    }
     if (result.healthy) console.log('重新登录成功，已确认接待程序连续读取消息。回复时段：'+REPLY_WINDOW_DESCRIPTION+'。');
     else if (!result.serviceResumed) console.log('登录已保存。原接待服务未启用，已保留原来的停止状态。');
     else { console.error('登录已保存，接待程序已恢复启动，但尚未验证连续读取成功。请把此结果告诉 Codex。'); process.exitCode = 2; }

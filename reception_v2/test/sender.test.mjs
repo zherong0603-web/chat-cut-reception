@@ -6,6 +6,7 @@ import path from 'node:path';
 import { openDatabase } from '../db.mjs';
 import { createSender, verifyNativeHistory } from '../sender.mjs';
 import { createReplySchedule } from '../reply-schedule.mjs';
+import { DEFAULT_CARD } from '../account-config.mjs';
 
 const accountId='aaaaaaaaaaaaaaaaaaaaaaaa', conversationId='bbbbbbbbbbbbbbbbbbbbbbbb';
 function fixture(overrides={}) {
@@ -27,6 +28,121 @@ function fixture(overrides={}) {
   const sender=createSender({store,browser,now:()=>2000,...(overrides.senderOptions||{})});
   return {dir,store,turn,scope,browser,sender};
 }
+
+for (const [kind, content, problem] of [
+  ['lead', '点开报价单留个微信就行。', 'throws'],
+  ['personal', '点开微信名片就能复制微信号。', 'missing'],
+  ['personal', '可以通过微信名片联系顾问。', 'not_ready'],
+  ['lead', '点开报价单留个微信就行。', 'no_click'],
+  ['wecom', '看到企微名片可以点开加一下。', 'throws'],
+  ['wecom', '看到企微名片可以点开加一下。', 'missing'],
+]) test(`card preflight blocks the unsent ${kind} pair (${problem})`, async t => {
+  const card = kind === 'wecom' ? DEFAULT_CARD : {kind, title:'测试卡片'};
+  const f = fixture({senderOptions:{card, accountId}});
+  t.after(() => { f.store.close(); fs.rmSync(f.dir, {recursive:true, force:true}); });
+  f.browser.state.manual = true;
+  if (problem === 'missing') delete f.browser.prepareCard;
+  if (problem === 'no_click') delete f.browser.clickPreparedCard;
+  if (problem === 'throws') f.browser.prepareCard = async () => { throw new Error('unique_native_card_tab_required'); };
+  if (problem === 'not_ready') f.browser.prepareCard = async () => false;
+  const text = f.store.createIntent({turnId:f.turn.turnId, kind:'text', content});
+  const pairCard = f.store.createIntent({turnId:f.turn.turnId, kind:'card', payload:{cardTitle:card.title}});
+  const result = await f.sender.sendTextAndCard(text.intentId, pairCard.intentId, f.scope, 1000, {deferReceipt:true});
+  assert.equal(result.state, 'send_blocked');
+  assert.equal(result.reason, 'card_preflight_failed');
+  assert.equal(result.settlement, undefined);
+  assert.deepEqual(f.browser.calls.filter(call => call !== 'prepare-card'), []);
+  for (const entry of [text, pairCard]) {
+    const intent = f.store.getIntent(entry.intentId);
+    assert.equal(intent.state, 'failed');
+    assert.equal(intent.payload.reason, 'card_preflight_failed');
+    assert.equal(intent.submittedAtMs, null);
+  }
+});
+
+test('a legacy WeCom adapter can still send an independent greeting with its single sendCard method', async t => {
+  const f = fixture();
+  t.after(() => { f.store.close(); fs.rmSync(f.dir, {recursive:true, force:true}); });
+  f.browser.state.manual = true;
+  delete f.browser.prepareCard;
+  delete f.browser.clickPreparedCard;
+  const text = f.store.createIntent({turnId:f.turn.turnId, kind:'text', content:'您好'});
+  const card = f.store.createIntent({turnId:f.turn.turnId, kind:'card', payload:{cardTitle:DEFAULT_CARD.title}});
+  const result = await f.sender.sendTextAndCard(text.intentId, card.intentId, f.scope, 1000);
+  assert.equal(result.state, 'sent');
+  assert.deepEqual(f.browser.calls, ['fill:您好', 'text', 'card']);
+});
+
+test('sender rejects cross-account and cross-customer intents before any browser action', async t => {
+  const f = fixture();
+  t.after(() => { f.store.close(); fs.rmSync(f.dir, {recursive:true, force:true}); });
+  f.browser.state.manual = true;
+  const text = f.store.createIntent({turnId:f.turn.turnId, kind:'text', content:'您好'});
+  const card = f.store.createIntent({turnId:f.turn.turnId, kind:'card', payload:{cardTitle:DEFAULT_CARD.title}});
+  for (const scope of [
+    {...f.scope, accountId:'c'.repeat(24)},
+    {...f.scope, conversationId:'d'.repeat(24)},
+  ]) {
+    f.browser.state.activeConversation = scope.conversationId;
+    await assert.rejects(f.sender.sendText(text.intentId, scope, 1000), /intent_scope_mismatch/);
+    await assert.rejects(f.sender.sendWeComCard(card.intentId, scope, 1000), /intent_scope_mismatch/);
+    await assert.rejects(f.sender.sendTextAndCard(text.intentId, card.intentId, scope, 1000), /intent_scope_mismatch/);
+  }
+  assert.deepEqual(f.browser.calls, []);
+  assert.equal(f.store.getIntent(text.intentId).state, 'prepared');
+  assert.equal(f.store.getIntent(card.intentId).state, 'prepared');
+});
+
+test('sender rejects a different account even when intent and scope agree', async t => {
+  const f = fixture({senderOptions:{accountId:'c'.repeat(24)}});
+  t.after(() => { f.store.close(); fs.rmSync(f.dir, {recursive:true, force:true}); });
+  const text = f.store.createIntent({turnId:f.turn.turnId, kind:'text', content:'您好'});
+  await assert.rejects(f.sender.enterHumanMode(f.scope), /sender_account_mismatch/);
+  f.browser.state.manual = true;
+  await assert.rejects(f.sender.sendText(text.intentId, f.scope, 1000), /sender_account_mismatch/);
+  assert.deepEqual(f.browser.calls, []);
+});
+
+test('sender rejects mismatched card titles or turns before preparing a combined send', async t => {
+  const f = fixture();
+  t.after(() => { f.store.close(); fs.rmSync(f.dir, {recursive:true, force:true}); });
+  f.browser.state.manual = true;
+  const text = f.store.createIntent({turnId:f.turn.turnId, kind:'text', content:'您好'});
+  const wrongCard = f.store.createIntent({turnId:f.turn.turnId, kind:'card', payload:{cardTitle:'其他账号的名片'}});
+  const later = f.store.ingestInbound({accountId, conversationId, eventId:'later', text:'新问题', platformTimeMs:9000});
+  const laterCard = f.store.createIntent({turnId:later.turnId, kind:'card', payload:{cardTitle:DEFAULT_CARD.title}});
+  await assert.rejects(f.sender.sendWeComCard(wrongCard.intentId, f.scope, 1000), /intent_card_mismatch/);
+  await assert.rejects(f.sender.sendTextAndCard(text.intentId, wrongCard.intentId, f.scope, 1000), /intent_card_mismatch/);
+  await assert.rejects(f.sender.sendTextAndCard(text.intentId, laterCard.intentId, f.scope, 1000), /intent_turn_mismatch/);
+  assert.deepEqual(f.browser.calls, []);
+});
+
+test('sender stops if account changes after filling the draft', async t => {
+  const f = fixture();
+  t.after(() => { f.store.close(); fs.rmSync(f.dir, {recursive:true, force:true}); });
+  f.browser.state.manual = true;
+  const mode = f.browser.mode;
+  f.browser.mode = async () => ({...await mode(), accountId:f.browser.calls.length ? 'c'.repeat(24) : accountId});
+  const text = f.store.createIntent({turnId:f.turn.turnId, kind:'text', content:'您好'});
+  await assert.rejects(f.sender.sendText(text.intentId, f.scope, 1000), /active_account_changed_before_send/);
+  assert.deepEqual(f.browser.calls, ['fill:您好']);
+  assert.equal(f.store.getIntent(text.intentId).state, 'prepared');
+});
+
+test('sender stops if account changes between submitting text and sending its card', async t => {
+  const f = fixture();
+  t.after(() => { f.store.close(); fs.rmSync(f.dir, {recursive:true, force:true}); });
+  f.browser.state.manual = true;
+  const mode = f.browser.mode;
+  f.browser.mode = async () => ({...await mode(), accountId:f.browser.calls.includes('text') ? 'c'.repeat(24) : accountId});
+  const text = f.store.createIntent({turnId:f.turn.turnId, kind:'text', content:'您好'});
+  const card = f.store.createIntent({turnId:f.turn.turnId, kind:'card', payload:{cardTitle:DEFAULT_CARD.title}});
+  const result = await f.sender.sendTextAndCard(text.intentId, card.intentId, f.scope, 1000);
+  assert.deepEqual(f.browser.calls, ['prepare-card','fill:您好','text']);
+  assert.equal(result.state, 'uncertain');
+  assert.equal(f.store.getIntent(text.intentId).state, 'uncertain');
+  assert.equal(f.store.getIntent(card.intentId).state, 'failed');
+});
 
 test('clicks takeover once when overlay is present',async()=>{
   const f=fixture();try{const receipt=await f.sender.enterHumanMode(f.scope);assert.equal(receipt.clicked,true);assert.deepEqual(f.browser.calls,['takeover']);}finally{f.store.close();fs.rmSync(f.dir,{recursive:true,force:true});}

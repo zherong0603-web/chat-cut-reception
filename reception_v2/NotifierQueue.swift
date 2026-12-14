@@ -59,7 +59,8 @@ func receptionCardPresentation(_ card: [String: Any]) -> ReceptionCardPresentati
     let details = card["details"] as? [String: Any] ?? [:]
     var lines: [ReceptionDialogueLine] = []
     let messages = timeline["messages"] as? [[String: Any]] ?? []
-    var sentText = false, sentCard = false, hasOurRecord = false
+    var sentText = false, hasOurRecord = false
+    var sentCards: [String] = []
     var latestReplyStatus: String?
     for message in messages {
         guard let text = usefulPopupText(message["text"]) else { continue }
@@ -72,8 +73,12 @@ func receptionCardPresentation(_ card: [String: Any]) -> ReceptionCardPresentati
             hasOurRecord = true
             let confirmed = message["status"] as? String == "confirmed"
             if message["kind"] as? String == "card" {
-                sentCard = sentCard || (confirmed && message["isAfterLatestCustomer"] as? Bool == true)
-                let status = confirmed ? "企业微信名片已发出" : "企业微信名片：" + popupSendStatus(message["status"] as? String)
+                let label = ["企业微信名片", "报价留资卡", "微信名片"].contains(text) ? text : "卡片"
+                let action = label == "企业微信名片" ? "发送名片" : "发送" + label
+                if confirmed && message["isAfterLatestCustomer"] as? Bool == true && !sentCards.contains(action) {
+                    sentCards.append(action)
+                }
+                let status = label + (confirmed ? "已发出" : "：" + popupSendStatus(message["status"] as? String))
                 lines.append(ReceptionDialogueLine(caption: time, text: status, isReceipt: true))
             } else {
                 sentText = sentText || (confirmed && message["isAfterLatestCustomer"] as? Bool == true)
@@ -95,12 +100,14 @@ func receptionCardPresentation(_ card: [String: Any]) -> ReceptionCardPresentati
     }
     var completed: [String] = []
     if sentText { completed.append("回复客户") }
-    if sentCard { completed.append("发送名片") }
+    completed += sentCards
     let contacts = details["contacts"] as? [[String: Any]] ?? []
     if contacts.contains(where: { $0["kind"] as? String == "wecom_added" && $0["verified"] as? Bool == true }) { completed.append("确认已加企微") }
     if completed.isEmpty, fields["我已完成"] == "已读取当前客户资料" { completed.append("已读取当前客户资料") }
+    let customer = usefulPopupText(fields["客户"]) ?? "客户名称未留存"
+    let account = usefulPopupText(card["accountName"])
     return ReceptionCardPresentation(
-        customer: usefulPopupText(fields["客户"]) ?? "客户名称未留存",
+        customer: account.map { $0 + " · " + customer } ?? customer,
         contact: usefulPopupText(fields["联系方式"]) ?? "尚未获得联系方式",
         openedAt: usefulPopupText(timeline["openedAt"]) ?? "开口时间未留存",
         latestReplyStatus: latestReplyStatus,

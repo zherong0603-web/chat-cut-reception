@@ -64,3 +64,32 @@ test('confirmed-absent uncertain intent is retired before a new retry intent',()
 test('explicit confirmed-missing retry can create a bounded extra attempt',()=>{
   const f=fixture();try{const turn=f.db.ingestInbound({accountId,conversationId,eventId:'event-limit',text:'价格',platformTimeMs:1000});for(let i=0;i<3;i++)f.db.createIntent({turnId:turn.turnId,kind:'text',content:`尝试${i}`});assert.throws(()=>f.db.createIntent({turnId:turn.turnId,kind:'card',payload:{cardTitle:'企微_运去哪海外仓（企微）'}}),/turn_attempt_limit_reached/);const retry=f.db.createIntent({turnId:turn.turnId,kind:'card',payload:{cardTitle:'企微_运去哪海外仓（企微）',retryAttempt:1},maxAttempts:6});assert.equal(retry.kind,'card');assert.equal(f.db.getTurn(turn.turnId).attemptCount,4);}finally{f.db.close();fs.rmSync(f.dir,{recursive:true,force:true});}
 });
+
+for (const [kind, value, source] of [['phone', '138'+'0'.repeat(8), 'customer_message'], ['lead_submitted', '已提交留资卡', 'sidebar']]) {
+  test(`first verified ${kind} upgrades an earlier hint at verification time exactly once`, () => {
+    const f = fixture();
+    const hint = { accountId, conversationId, kind, value, source, verified: false, observedAtMs: 100 };
+    const real = { ...hint, source: 'profile', verified: true, observedAtMs: 200 };
+    try {
+      const id = f.db.upsertContact(hint);
+      assert.notEqual(f.db.getConversation(accountId, conversationId).contactState, 'obtained');
+      if (source === 'sidebar') {
+        f.db.db.prepare('UPDATE contacts SET verified=1 WHERE contact_id=?').run(id);
+      }
+      assert.equal(f.db.getContactEvidence(accountId, conversationId).knownAt, null);
+      assert.equal(f.db.upsertContact(real), id);
+      f.db.upsertContact({ ...real, observedAtMs: 300 });
+      f.db.upsertContact({ ...hint, observedAtMs: 400 });
+      const row = f.db.db.prepare('SELECT * FROM contacts WHERE contact_id=?').get(id);
+      assert.equal(row.source, 'profile');
+      assert.equal(row.verified, 1);
+      assert.equal(row.observed_at_ms, 200);
+      assert.equal(f.db.getContactEvidence(accountId, conversationId).knownAt, 200);
+      assert.equal(f.db.getContactEvidence('other', conversationId).knownAt, null);
+      assert.equal(f.db.getConversation(accountId, conversationId).contactState, 'obtained');
+    } finally {
+      f.db.close();
+      fs.rmSync(f.dir, { recursive: true, force: true });
+    }
+  });
+}

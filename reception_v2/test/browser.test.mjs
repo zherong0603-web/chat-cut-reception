@@ -88,7 +88,7 @@ test('configured card sender has no config shadowing and clicks the exact native
   const active={};const page={locator(selector){if(selector.includes('.sx-contact-item.active'))return active;if(selector==='#walle-ad')return{filter:()=>root};throw new Error('unexpected_page_locator:'+selector);}};
   const {sendConfiguredWeComCard}=await import('../browser.mjs');
   await sendConfiguredWeComCard({page,scope,cardConfig,assertActive:async()=>calls.push('active')});
-  assert.deepEqual(calls.filter(x=>['active','title-visible','tab','hover','send'].includes(x)),['active','tab','title-visible','active','hover','send','active']);
+  assert.deepEqual(calls.filter(x=>['active','title-visible','tab','hover','send'].includes(x)),['active','tab','title-visible','active','hover','active','send','active']);
 });
 
 test('browser launch options use the full Chromium executable instead of old headless shell',async()=>{
@@ -154,4 +154,17 @@ for(const helper of ['sendConfiguredWeComCard','clickPreparedWeComCard'])test(`$
  const fn=(await import('../browser.mjs'))[helper];
  await assert.rejects(()=>fn({page,scope,sourcePlatformTimeMs:source,replySchedule:createReplySchedule({now:()=>now}),now:()=>now}),/outside_inbound_reply_window/);
  assert.equal(calls.length,0);
+});
+
+for (const reason of ['draft','late_edit','assistant']) test('final text click rejects changed '+reason,async()=>{
+  let checks=0,clicked=false;
+  const button={count:async()=>1,isEnabled:async()=>true,click:async()=>{clicked=true;}};
+  const input={count:async()=>1,inputValue:async()=>(reason==='draft'||(reason==='late_edit'&&checks>=2))?'edited':'original'};
+  const root={count:async()=>1,locator:s=>({filter:()=>s.includes('textarea')?input:button})};
+  const page={locator:s=>s==='#walle-ad'?{filter:()=>root}:{}};
+  const {clickConfiguredTextSend}=await import('../browser.mjs');
+  const assertActive=async()=>({manual: ++checks===1||reason!=='assistant',inputReady:true,overlayVisible:false,takeoverVisible:false});
+  await assert.rejects(()=>clickConfiguredTextSend({page,scope,assertActive,expectedText:'original'}),
+    reason!=='assistant'?/draft_changed/:/manual_mode_required/);
+  assert.equal(clicked,false);
 });

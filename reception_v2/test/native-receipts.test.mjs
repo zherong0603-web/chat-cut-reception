@@ -15,7 +15,7 @@ function observedRecord(rows,base=Date.now()) {return {status:200,responseOk:tru
 async function fixture(get=async()=>({status:()=>200,json:async()=>envelope([])})){
  const dir=fs.mkdtempSync(path.join(os.tmpdir(),'native-receipt-test-')),modulePath=path.join(dir,'fake-playwright.mjs');
  const events=new Map(),requests=[];const locator={first(){return this;},waitFor:async()=>{},count:async()=>1};
- const page={on:()=>{},goto:async()=>{},locator:()=>locator,title:async()=>'测试账号-私信通',isClosed:()=>false};
+ const page={on:()=>{},goto:async()=>{},locator:selector=>selector.includes('.ai-new-hand-modal') ? {count:async()=>0} : locator,title:async()=>'测试账号-私信通',isClosed:()=>false};
  const context={pages:()=>[page],on:(name,fn)=>events.set(name,fn),close:async()=>events.get('close')?.(),request:{get:async(url,options)=>{requests.push({url,options,startedAtMs:Date.now()});return get(url,options,requests.length);}}};
  const globalKey=`__nativeReceiptFixture_${path.basename(dir).replaceAll('-','_')}`;globalThis[globalKey]=context;
  fs.writeFileSync(modulePath,`export const chromium={executablePath:()=>'/unused-offline-fixture',launchPersistentContext:async()=>globalThis[${JSON.stringify(globalKey)}]};`);
@@ -117,6 +117,38 @@ for(const field of ['content','sender_id','created_at'])test(`a conflicting ${fi
  try{const receipt=await f.browser.waitForReceipt(intent('text'),{startedAtMs:base-100,timeoutMs:30});assert.equal(receipt.serverStatus,'pending');}
  finally{await f.close();}
 });
+
+for (const kind of ['text', 'card']) test(`explicit inbound direction cannot confirm ${kind} with outbound IDs`, () => {
+  const base = 100_000;
+  const row = nativeRow(kind, base - 50);
+  const reader = createNativeReceiptReader({ accountId, card, now: () => base, nativeRecords: [observedRecord([row], base)] });
+  const peek = () => reader.peekReceipt(intent(kind), { startedAtMs: base - 100 });
+  row.sixin_message.direction = 'OUTBOUND';
+  assert.equal(peek().serverStatus, 'confirmed');
+  row.sixin_message.direction = 'INBOUND';
+  assert.equal(peek().serverStatus, 'pending');
+});
+
+for (const [kind, fields] of [['lead', ['cardType', 'title', 'objectId']], ['personal', ['cardType']]]) {
+  for (const field of fields) test(`conflicting ${kind} ${field} across reads invalidates the same native ID`, () => {
+    const base = 100_000;
+    const asset = { kind, id: '123', title: '示例卡片', visibleName: '示例客服', objectId: 'e'.repeat(24) };
+    const body = kind === 'lead'
+      ? { contentType: 'LEAD_GENERATION_CARD', cardType: '1', id: asset.id, title: asset.title, objectId: asset.objectId }
+      : { contentType: 'COMMERCIAL_BUSINESS_CARD', cardType: 'ad_copy_wechat', id: asset.id, name: asset.visibleName };
+    const row = nativeRow('card', base - 50);
+    row.sixin_message.content = JSON.stringify(body);
+    const records = [observedRecord([row], base)];
+    const reader = createNativeReceiptReader({ accountId, card: asset, now: () => base, nativeRecords: records });
+    const peek = () => reader.peekReceipt({ ...intent('card'), payload: { cardTitle: asset.title } }, { startedAtMs: base - 100 });
+    assert.equal(peek().serverStatus, 'confirmed');
+    const conflict = structuredClone(row);
+    conflict.sixin_message.content = JSON.stringify({ ...body, [field]: 'different' });
+    records.push(observedRecord([conflict], base + 10));
+    assert.equal(peek().serverStatus, 'pending');
+    assert.equal(peek().reason, 'native_receipt_ambiguous');
+  });
+}
 
 test('mutable non-identity card metadata does not create a false receipt conflict',async()=>{
  const base=Date.now(),f=await fixture(),first=nativeRow('card',base-50),second=structuredClone(first);
@@ -294,4 +326,24 @@ test('a native variant remains the fallback when no preferred request was observ
   } finally {
     await f.close();
   }
+});
+
+for (const key of ['id','created_at','content']) {
+  test('rejects array masquerading as receipt '+key,()=>{
+    const now=Date.now(),row=nativeRow('text',now-40);
+    row.sixin_message[key]=[row.sixin_message[key]];
+    const reader=createNativeReceiptReader({accountId,card:null,nativeRecords:[observedRecord([row],now)]});
+    assert.notEqual(reader.peekReceipt(intent('text'),{startedAtMs:now-100}).serverStatus,'confirmed');
+  });
+}
+
+test('malformed receipt objects never interrupt verification',()=>{
+  const now=Date.now();
+  const rows=['id','content','created_at'].map(key=>{
+    const row=nativeRow('text',now-40);
+    row.sixin_message[key]={toString:null,valueOf:null};
+    return row;
+  });
+  const reader=createNativeReceiptReader({accountId,card:null,nativeRecords:[observedRecord(rows,now)]});
+  assert.equal(reader.peekReceipt(intent('text'),{startedAtMs:now-100}).serverStatus,'pending');
 });

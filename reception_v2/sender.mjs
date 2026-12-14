@@ -24,23 +24,42 @@ function isPlatformBlock(error) {
   return error?.code === 'platform_blocked' || /platform_blocked|发送受限|无法发送/.test(String(error?.message || ''));
 }
 
-export function createSender({ store, browser, card = DEFAULT_CARD, now = Date.now, replySchedule = null }) {
+export function createSender({ store, browser, accountId = null, card = DEFAULT_CARD, now = Date.now, replySchedule = null }) {
   if (!store || !browser) throw new TypeError('store_and_browser_required');
+  // Only older, unbound WeCom adapters implement a single sendCard step.
+  const legacyWeCom = accountId === null && (!card?.kind || card.kind === 'wecom');
+
+  function assertIntentScope(intent, scope) {
+    if (!intent.accountId || !intent.conversationId || intent.accountId !== scope.accountId || intent.conversationId !== scope.conversationId) {
+      throw new Error('intent_scope_mismatch');
+    }
+    if (intent.kind === 'card' && (!card?.title || intent.payload?.cardTitle !== card.title)) {
+      throw new Error('intent_card_mismatch');
+    }
+  }
+
+  async function readScopedMode(scope) {
+    if (accountId !== null && accountId !== scope.accountId) throw new Error('sender_account_mismatch');
+    const mode = await browser.mode(scope);
+    if (mode.pageVisible === false) throw new Error('page_not_visible');
+    if (mode.accountId != null && mode.accountId !== scope.accountId) throw new Error('active_account_changed_before_send');
+    if (mode.conversationId != null && mode.conversationId !== scope.conversationId) throw new Error('active_uid_changed_before_send');
+    return mode;
+  }
 
   function assertReplyWindow(sourcePlatformTimeMs){assertReplySourceWindow(replySchedule,sourcePlatformTimeMs,now());}
 
   async function enterHumanMode(scope,sourcePlatformTimeMs=null) {
     assertReplyWindow(sourcePlatformTimeMs);
-    const before = await browser.mode(scope);
+    const before = await readScopedMode(scope);
     assertReplyWindow(sourcePlatformTimeMs);
-    if (before.pageVisible === false) throw new Error('page_not_visible');
     if (!before.scopeReady) throw new Error('scope_not_ready');
     if (before.manual && before.inputReady) return { clicked: false, before, after: before };
     if (!before.takeoverVisible) throw new Error('native_takeover_control_required');
     await browser.clickTakeover(scope,sourcePlatformTimeMs);
     let after = null;
     for (let index = 0; index < 20; index++) {
-      after = await browser.mode(scope);
+      after = await readScopedMode(scope);
       assertReplyWindow(sourcePlatformTimeMs);
       if (after.manual && after.inputReady) return { clicked: true, before, after };
       await new Promise(resolve => setTimeout(resolve, 25));
@@ -136,10 +155,8 @@ export function createSender({ store, browser, card = DEFAULT_CARD, now = Date.n
   }
 
   async function assertSafeMode(scope) {
-    const mode = await browser.mode(scope);
-    if (mode.pageVisible === false) throw new Error('page_not_visible');
+    const mode = await readScopedMode(scope);
     if (!mode.scopeReady) throw new Error('scope_not_ready');
-    if (mode.conversationId && mode.conversationId !== scope.conversationId) throw new Error('active_uid_changed_before_send');
     if (!mode.manual || !mode.inputReady) throw new Error('native_manual_mode_required');
     return mode;
   }
@@ -147,11 +164,9 @@ export function createSender({ store, browser, card = DEFAULT_CARD, now = Date.n
   async function sendText(intentId, scope, sourcePlatformTimeMs, { deferReceipt = false } = {}) {
     const intent = store.getIntent(intentId);
     if (!['text', 'contact_fallback'].includes(intent.kind) || intent.state !== OutboxState.PREPARED) throw new Error('intent_not_prepared');
+    assertIntentScope(intent, scope);
     try{assertReplyWindow(sourcePlatformTimeMs);}catch(error){if(isOutsideReplyWindow(error))return {state:'outside_reply_hours',intent:store.markFailed(intentId,outsideFailureReason(error))};throw error;}
-    const mode = await browser.mode(scope);
-    if (mode.pageVisible === false) throw new Error('page_not_visible');
-    if (mode.conversationId && mode.conversationId !== scope.conversationId) throw new Error('active_uid_changed_before_send');
-    if (!mode.manual || !mode.inputReady) throw new Error('native_manual_mode_required');
+    await assertSafeMode(scope);
     try{assertReplyWindow(sourcePlatformTimeMs);}catch(error){if(isOutsideReplyWindow(error))return {state:'outside_reply_hours',intent:store.markFailed(intentId,outsideFailureReason(error))};throw error;}
     try { await browser.fillText(scope, intent.content,sourcePlatformTimeMs); }
     catch (error) {
@@ -159,10 +174,7 @@ export function createSender({ store, browser, card = DEFAULT_CARD, now = Date.n
       if (isPlatformBlock(error)) return { state: 'send_blocked', intent: store.markFailed(intentId, 'platform_blocked') };
       throw error;
     }
-    const afterFill = await browser.mode(scope);
-    if (afterFill.pageVisible === false) throw new Error('page_not_visible');
-    if (afterFill.conversationId && afterFill.conversationId !== scope.conversationId) throw new Error('active_uid_changed_before_send');
-    if (!afterFill.manual || !afterFill.inputReady) throw new Error('native_manual_mode_required');
+    await assertSafeMode(scope);
     try{assertReplyWindow(sourcePlatformTimeMs);}catch(error){if(isOutsideReplyWindow(error))return {state:'outside_reply_hours',intent:store.markFailed(intentId,outsideFailureReason(error))};throw error;}
     const startedAtMs = now();
     store.markSending(intentId, startedAtMs);
@@ -184,11 +196,9 @@ export function createSender({ store, browser, card = DEFAULT_CARD, now = Date.n
   async function sendWeComCard(intentId, scope, sourcePlatformTimeMs) {
     const intent = store.getIntent(intentId);
     if (intent.kind !== 'card' || intent.state !== OutboxState.PREPARED) throw new Error('intent_not_prepared');
+    assertIntentScope(intent, scope);
     try{assertReplyWindow(sourcePlatformTimeMs);}catch(error){if(isOutsideReplyWindow(error))return {state:'outside_reply_hours',intent:store.markFailed(intentId,outsideFailureReason(error))};throw error;}
-    const mode = await browser.mode(scope);
-    if (mode.pageVisible === false) throw new Error('page_not_visible');
-    if (mode.conversationId && mode.conversationId !== scope.conversationId) throw new Error('active_uid_changed_before_send');
-    if (!mode.manual || !mode.inputReady) throw new Error('native_manual_mode_required');
+    await assertSafeMode(scope);
     try{assertReplyWindow(sourcePlatformTimeMs);}catch(error){if(isOutsideReplyWindow(error))return {state:'outside_reply_hours',intent:store.markFailed(intentId,outsideFailureReason(error))};throw error;}
     const startedAtMs = now();
     store.markSending(intentId, startedAtMs);
@@ -210,18 +220,31 @@ export function createSender({ store, browser, card = DEFAULT_CARD, now = Date.n
     const textIntent = store.getIntent(textIntentId), cardIntent = store.getIntent(cardIntentId);
     if (textIntent.kind !== 'text' || textIntent.state !== OutboxState.PREPARED ||
         cardIntent.kind !== 'card' || cardIntent.state !== OutboxState.PREPARED) throw new Error('intent_not_prepared');
+    assertIntentScope(textIntent, scope);
+    assertIntentScope(cardIntent, scope);
+    if (!textIntent.turnId || textIntent.turnId !== cardIntent.turnId) throw new Error('intent_turn_mismatch');
     try{assertReplyWindow(sourcePlatformTimeMs);}catch(error){if(isOutsideReplyWindow(error)){store.markFailed(textIntentId,outsideFailureReason(error));store.markFailed(cardIntentId,outsideFailureReason(error));return {state:'outside_reply_hours',text:{state:'failed',intent:store.getIntent(textIntentId)},card:{state:'failed',intent:store.getIntent(cardIntentId)},withinTwoSeconds:false,withinThreeSeconds:false};}throw error;}
-    const mode = await browser.mode(scope);
-    if (mode.pageVisible === false) throw new Error('page_not_visible');
-    if (mode.conversationId && mode.conversationId !== scope.conversationId) throw new Error('active_uid_changed_before_send');
-    if (!mode.manual || !mode.inputReady) throw new Error('native_manual_mode_required');
+    await assertSafeMode(scope);
     try{assertReplyWindow(sourcePlatformTimeMs);}catch(error){if(isOutsideReplyWindow(error)){store.markFailed(textIntentId,outsideFailureReason(error));store.markFailed(cardIntentId,outsideFailureReason(error));return {state:'outside_reply_hours',text:{state:'failed',intent:store.getIntent(textIntentId)},card:{state:'failed',intent:store.getIntent(cardIntentId)},withinTwoSeconds:false,withinThreeSeconds:false};}throw error;}
-    let cardPrepared=false;
-    if(typeof browser.prepareCard==='function'){
-      try{await browser.prepareCard(scope,sourcePlatformTimeMs);cardPrepared=true;}catch(error){
+    function blockUnsubmittedPair(reason = 'card_preflight_failed') {
+      const block = id => ({state:'send_blocked', intent:store.markFailed(id, reason)});
+      return {state:'send_blocked', reason, text:block(textIntentId), card:block(cardIntentId),
+        withinTwoSeconds:false, withinThreeSeconds:false};
+    }
+    const usePreparedCard = typeof browser.prepareCard === 'function';
+    if (usePreparedCard) {
+      if (typeof browser.clickPreparedCard !== 'function') return blockUnsubmittedPair();
+      let prepared;
+      try {
+        prepared = await browser.prepareCard(scope, sourcePlatformTimeMs);
+      } catch (error) {
         if(isOutsideReplyWindow(error)){store.markFailed(textIntentId,outsideFailureReason(error));store.markFailed(cardIntentId,outsideFailureReason(error));return {state:'outside_reply_hours',text:{state:'failed',intent:store.getIntent(textIntentId)},card:{state:'failed',intent:store.getIntent(cardIntentId)},withinTwoSeconds:false,withinThreeSeconds:false};}
+        return blockUnsubmittedPair(isPlatformBlock(error) ? 'platform_blocked' : 'card_preflight_failed');
       }
+      if (prepared === false || prepared?.ready === false) return blockUnsubmittedPair();
       await assertSafeMode(scope);
+    } else if (!legacyWeCom || typeof browser.clickPreparedCard === 'function' || typeof browser.sendCard !== 'function') {
+      return blockUnsubmittedPair();
     }
     try{assertReplyWindow(sourcePlatformTimeMs);}catch(error){if(isOutsideReplyWindow(error)){store.markFailed(textIntentId,outsideFailureReason(error));store.markFailed(cardIntentId,outsideFailureReason(error));return {state:'outside_reply_hours',text:{state:'failed',intent:store.getIntent(textIntentId)},card:{state:'failed',intent:store.getIntent(cardIntentId)},withinTwoSeconds:false,withinThreeSeconds:false};}throw error;}
     try { await browser.fillText(scope, textIntent.content,sourcePlatformTimeMs); }
@@ -240,10 +263,19 @@ export function createSender({ store, browser, card = DEFAULT_CARD, now = Date.n
       store.markUncertain(textIntentId, { error: error?.message || 'send_error' });
       return { state: 'uncertain', text: { state: 'uncertain', intent: store.getIntent(textIntentId) }, card: null };
     }
-    await assertSafeMode(scope);
+    try {
+      await assertSafeMode(scope);
+    } catch (error) {
+      const reason = error?.message || 'scope_check_failed_after_text_submit';
+      return {
+        state: 'uncertain',
+        text: { state: 'uncertain', intent: store.markUncertain(textIntentId, { error: reason }) },
+        card: { state: 'failed', intent: store.markFailed(cardIntentId, reason) },
+      };
+    }
     try{assertReplyWindow(sourcePlatformTimeMs);}catch(error){if(!isOutsideReplyWindow(error))throw error;store.markUncertain(textIntentId,{error:'reply_window_closed_after_text_submit'});store.markFailed(cardIntentId,outsideFailureReason(error));return {state:'outside_reply_hours',text:{state:'uncertain',intent:store.getIntent(textIntentId)},card:{state:'failed',intent:store.getIntent(cardIntentId)},withinTwoSeconds:false,withinThreeSeconds:false};}
     const cardStartedAtMs = now(); store.markSending(cardIntentId, cardStartedAtMs);
-    try { if(cardPrepared===true)await browser.clickPreparedCard(scope,sourcePlatformTimeMs);else await browser.sendCard(scope,sourcePlatformTimeMs); }
+    try { if(usePreparedCard)await browser.clickPreparedCard(scope,sourcePlatformTimeMs);else await browser.sendCard(scope,sourcePlatformTimeMs); }
     catch (error) {
       store.markUncertain(textIntentId, { error: 'card_send_failed_after_text_submit' });
       if(isOutsideReplyWindow(error))return {state:'outside_reply_hours',text:{state:'uncertain',intent:store.getIntent(textIntentId)},card:{state:'failed',intent:store.markFailed(cardIntentId,outsideFailureReason(error))},withinTwoSeconds:false,withinThreeSeconds:false};

@@ -1,7 +1,8 @@
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
-import { CARD_CLICK_ACK_TEXT } from './domain.mjs';
+import { CARD_CLICK_ACK_TEXT, contentHash } from './domain.mjs';
+import { DEFAULT_CARD } from './account-config.mjs';
 
 const KINDS = new Set(['ready_to_follow']);
 const HIDDEN_KINDS = new Set(['needs_operator', 'send_failed']);
@@ -24,7 +25,8 @@ function bounded(value, length = 600) { return String(value ?? '').replace(/\s+/
 
 export function renderCardText(card) {
   const f = card.fields || {};
-  return [LABELS[card.kind], '客户：' + (f['客户'] || ''), '想了解：' + (f['想了解'] || ''),
+  return [LABELS[card.kind], ...(card.accountName ? ['账号：' + card.accountName] : []),
+    '客户：' + (f['客户'] || ''), '想了解：' + (f['想了解'] || ''),
     '联系方式：' + (f['联系方式'] || ''), '我已完成：' + (f['我已完成'] || ''), '下一步：' + (f['下一步'] || '')].join('\n');
 }
 
@@ -41,9 +43,26 @@ function transcriptText(value) {
   return typeof value === 'string' && value.trim() ? value : '';
 }
 
-export function buildReceptionTimeline(db, accountId, uid, saved = {}) {
+function cardLabel(row, receipt, options) {
+  const { card = options.accountName || options.accountId ? null : DEFAULT_CARD, personalCard } = options;
+  // Failed or uncertain submissions can lose the payload. The original title hash stays in outbox.
+  const matches = [card, personalCard].filter(candidate => {
+    if (!candidate?.title) return false;
+    if (receipt.cardTitle != null && receipt.cardTitle !== candidate.title) return false;
+    return !row.content_hash || row.content_hash === contentHash(JSON.stringify({cardTitle:candidate.title}));
+  });
+  if (matches.length !== 1) return '卡片';
+  switch (matches[0].kind) {
+    case 'lead': return '报价留资卡';
+    case 'personal': return '微信名片';
+    case 'wecom': return '企业微信名片';
+    default: return matches[0].csaAccountNo ? '企业微信名片' : '卡片';
+  }
+}
+
+export function buildReceptionTimeline(db, accountId, uid, saved = {}, options = {}) {
   const inbound = db.prepare("SELECT DISTINCT e.event_id,e.platform_time_ms,i.text FROM events e LEFT JOIN turn_inbound_events i ON i.event_id=e.event_id AND i.turn_id IN (SELECT turn_id FROM turns WHERE account_id=e.account_id AND conversation_id=e.conversation_id) WHERE e.account_id=? AND e.conversation_id=? AND e.type='CUSTOMER_MESSAGE' ORDER BY e.platform_time_ms,e.event_id").all(accountId, uid);
-  const rows = db.prepare("SELECT o.kind,o.state,o.content,o.evidence_json,o.submitted_at_ms,(SELECT json_group_array(event_id) FROM turn_inbound_events WHERE turn_id=o.turn_id) AS source_event_ids_json FROM outbox o WHERE o.account_id=? AND o.conversation_id=? ORDER BY o.created_at,o.intent_id").all(accountId, uid);
+  const rows = db.prepare("SELECT o.kind,o.state,o.content,o.content_hash,o.evidence_json,o.submitted_at_ms,(SELECT json_group_array(event_id) FROM turn_inbound_events WHERE turn_id=o.turn_id) AS source_event_ids_json FROM outbox o WHERE o.account_id=? AND o.conversation_id=? ORDER BY o.created_at,o.intent_id").all(accountId, uid);
   const customers = inbound.filter(row => transcriptText(row.text)).map(row => ({
     role: 'customer', text: row.text, timeMs: Number.isFinite(row.platform_time_ms) ? row.platform_time_ms : null,
     nativeId: row.event_id, status: 'observed',
@@ -95,7 +114,7 @@ export function buildReceptionTimeline(db, accountId, uid, saved = {}) {
         if (replyPriority[status] > replyPriority[customer.replyStatus]) customer.replyStatus = status;
       }
     }
-    return {role: 'our', text: row.kind === 'card' ? '企业微信名片' : transcriptText(row.content), timeMs,
+    return {role: 'our', text: row.kind === 'card' ? cardLabel(row, receipt, options) : transcriptText(row.content), timeMs,
       status: confirmed ? 'confirmed' : row.state, kind: row.kind,
       isAfterLatestCustomer: (questionReply || row.kind === 'card') && confirmedAfter(latestCustomer) && sourceIds.includes(latestCustomer.nativeId)};
   });
@@ -109,7 +128,9 @@ export function buildReceptionTimeline(db, accountId, uid, saved = {}) {
     sentMessages: sentMessages || '本程序没有发送记录'};
 }
 
-export function createNotifierStore(runtimeDir, { db = null } = {}) {
+export function createNotifierStore(runtimeDir, options = {}) {
+  const { db = null } = options;
+  const accountName = bounded(options.accountName, 80);
   const file = path.join(runtimeDir, queueName);
   const hiddenFile = path.join(runtimeDir, hiddenName);
   const ackRequestFile = path.join(runtimeDir, ackRequestName);
@@ -117,7 +138,19 @@ export function createNotifierStore(runtimeDir, { db = null } = {}) {
   function serialize(operation) { const next = mutationTail.then(operation, operation); mutationTail = next.then(() => undefined, () => undefined); return next; }
   async function read() {
     if (!fs.existsSync(file)) return [];
-    try { const value = JSON.parse(fs.readFileSync(file, 'utf8')); return Array.isArray(value) ? value.map(card=>{try{return db?{...card,timeline:buildReceptionTimeline(db,card.accountId,card.conversationId,card.details||{})}:card;}catch{return card;}}) : []; }
+    try {
+      const value = JSON.parse(fs.readFileSync(file, 'utf8'));
+      if (!Array.isArray(value)) return [];
+      return value.map(card => {
+        if (options.accountId && card.accountId !== options.accountId) return card;
+        const notice = accountName ? {...card, accountName} : card;
+        if (!db) return notice;
+        try {
+          const timeline = buildReceptionTimeline(db, card.accountId, card.conversationId, card.details || {}, options);
+          return {...notice, timeline};
+        } catch { return notice; }
+      });
+    }
     catch { return []; }
   }
   async function write(cards) { atomicJson(file, cards.slice(-100)); }
@@ -138,8 +171,8 @@ export function createNotifierStore(runtimeDir, { db = null } = {}) {
   function flushAcknowledgements() { return serialize(flushAcknowledgementsInner); }
   function cardFor(input) {
     const dedupeKey = [input.kind, input.accountId, input.conversationId, input.contact].join('\0');
-    const timeline=db?buildReceptionTimeline(db,input.accountId,input.conversationId,input.details||{}):null;
-    return {timeline, dedupeKey, noticeId: crypto.randomUUID(), kind: input.kind,
+    const timeline=db?buildReceptionTimeline(db,input.accountId,input.conversationId,input.details||{},options):null;
+    return {timeline, accountName, dedupeKey, noticeId: crypto.randomUUID(), kind: input.kind,
       fields: { '客户': bounded(input.customer, 80), '想了解': bounded(input.need),
         '联系方式': bounded(input.contact), '我已完成': bounded(input.completed), '下一步': bounded(input.next) },
       details: input.details && typeof input.details === 'object' ? input.details : {},
@@ -147,6 +180,7 @@ export function createNotifierStore(runtimeDir, { db = null } = {}) {
       createdAt: new Date().toISOString(), acknowledgedAt: null};
   }
   function enqueue(input) { return serialize(async () => {
+    if (options.accountId && input.accountId !== options.accountId) throw new Error('notifier_account_mismatch');
     if (HIDDEN_KINDS.has(input.kind)) {
       const events=await readHidden();const dedupeKey=[input.kind,input.accountId,input.conversationId,input.contact].join('\0');
       const duplicate=events.find(event=>event.dedupeKey===dedupeKey);if(duplicate)return duplicate;

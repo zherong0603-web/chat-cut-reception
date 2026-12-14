@@ -73,3 +73,13 @@ test('closing the terminal cancels login and runs service restoration',async()=>
  clearTimeout(timer);
  assert.equal(result.code,0,errors);assert.equal(result.signal,null);assert.match(output,/RESTORED/);
 });
+
+test('dedicated secondary launcher resumes after an interrupted first installation only after successful login',async()=>{
+ const {deps,calls}=fixture({loaded:false});
+ const result=await reloginReception({...deps,installOnLogin:true});
+ assert.equal(result.healthy,true);
+ assert.deepEqual(calls,['released','login','resume','verify']);
+ const failure=fixture({loaded:false,loginError:'no_login'});
+ await assert.rejects(()=>reloginReception({...failure.deps,installOnLogin:true}),/no_login/);
+ assert.deepEqual(failure.calls,['released','login']);
+});

@@ -201,6 +201,17 @@ class V2Database {
       .all(accountId, conversationId).map(row => row.content);
   }
 
+  getContactEvidence(accountId, conversationId) {
+    return this.db.prepare(`SELECT
+      MIN(CASE WHEN verified=1 AND (
+        (source='profile' AND kind IN ('wecom_added','lead_submitted','phone','wechat'))
+        OR (source='customer_message' AND kind IN ('phone','wechat'))
+      ) THEN observed_at_ms END) AS knownAt,
+      MIN(CASE WHEN source='profile' AND kind='wecom_added' AND verified=1 THEN observed_at_ms END) AS wecomAt,
+      MIN(CASE WHEN source='sidebar' AND kind='lead_submitted' THEN observed_at_ms END) AS sidebarAt
+      FROM contacts WHERE account_id=? AND conversation_id=?`).get(accountId, conversationId);
+  }
+
   getProfileWeComAddedAt(accountId, conversationId) {
     return this.db.prepare(`SELECT MIN(observed_at_ms) AS at FROM contacts WHERE account_id=? AND conversation_id=?
       AND kind='wecom_added' AND verified=1 AND source='profile'`).get(accountId, conversationId).at;
@@ -322,22 +333,33 @@ class V2Database {
     return this.getIntent(intentId);
   }
 
-  upsertContact({ accountId, conversationId, kind, value, source, verified = false, observedAtMs = Date.now() }) {
+  upsertContact({ accountId, conversationId, kind, value, source, verified, observedAtMs = Date.now() }) {
     if (!['phone', 'wechat', 'wechat_candidate', 'wecom_added', 'lead_submitted'].includes(kind)) throw new TypeError('invalid_contact_kind');
+    const confirmed = verified && source !== 'sidebar' && kind !== 'wechat_candidate';
     const now = nowIso();
-    this.db.prepare(`INSERT OR IGNORE INTO conversations
-      (account_id,conversation_id,nickname,state,contact_state,updated_at)
-      VALUES(?,?,?,?,?,?)`).run(accountId, conversationId, null, ConversationState.CHATTING, 'obtained', now);
-    const existing = this.db.prepare('SELECT * FROM contacts WHERE account_id=? AND conversation_id=? AND kind=? AND value=?')
-      .get(accountId, conversationId, kind, value);
-    if (existing) return existing.contact_id;
-    const contactId = crypto.randomUUID();
-    this.db.prepare(`INSERT INTO contacts
-      (contact_id,account_id,conversation_id,kind,value,source,verified,observed_at_ms,created_at)
-      VALUES(?,?,?,?,?,?,?,?,?)`).run(contactId, accountId, conversationId, kind, value, source, verified ? 1 : 0, observedAtMs, now);
-    this.db.prepare('UPDATE conversations SET contact_state=?,updated_at=? WHERE account_id=? AND conversation_id=?')
-      .run('obtained', now, accountId, conversationId);
-    return contactId;
+    return transaction(this.db, () => {
+      const existing = this.db.prepare('SELECT * FROM contacts WHERE account_id=? AND conversation_id=? AND kind=? AND value=?')
+        .get(accountId, conversationId, kind, value);
+      const id = existing?.contact_id ?? crypto.randomUUID();
+      if (existing) {
+        // Older sidebar labels used verified=1. They cannot establish the
+        // time of a later real submission, even if the display values match.
+        if (!confirmed || (existing.verified && existing.source !== 'sidebar')) return id;
+        this.db.prepare('UPDATE contacts SET source=?,verified=1,observed_at_ms=? WHERE contact_id=?')
+          .run(source, observedAtMs, id);
+      } else {
+        this.db.prepare(`INSERT INTO contacts
+          (contact_id,account_id,conversation_id,kind,value,source,verified,observed_at_ms,created_at)
+          VALUES(?,?,?,?,?,?,?,?,?)`).run(id, accountId, conversationId, kind, value, source, confirmed ? 1 : 0, observedAtMs, now);
+      }
+      const state = confirmed || (source === 'profile' && verified === undefined) ? 'obtained' : 'none';
+      this.db.prepare(`INSERT INTO conversations
+        (account_id,conversation_id,state,contact_state,updated_at)
+        VALUES(?,?,?,?,?) ON CONFLICT(account_id,conversation_id) DO UPDATE SET
+          contact_state=excluded.contact_state,updated_at=excluded.updated_at
+        WHERE excluded.contact_state='obtained'`).run(accountId, conversationId, ConversationState.CHATTING, state, now);
+      return id;
+    });
   }
 
   listOverdueRows({ accountId } = {}) {

@@ -1,7 +1,10 @@
 export const REPLY_TIME_ZONE='Asia/Shanghai';
-export const REPLY_WINDOW_START='07:00:00';
-export const REPLY_WINDOW_LAST_SEND='23:59:29';
-export const REPLY_WINDOW_DESCRIPTION='每天07:00至09:00、18:00至24:00（23:59:30起停止提交新消息）';
+export const REPLY_WINDOW_START='18:00:00';
+export const REPLY_WINDOW_LAST_SEND='08:59:59';
+export const REPLY_WINDOW_DESCRIPTION='每天18:00至次日09:00（北京时间，跨零点连续接待）';
+const eveningStart = clockSeconds(REPLY_WINDOW_START);
+const morningEnd = clockSeconds(REPLY_WINDOW_LAST_SEND) + 1;
+const dayMs = 86_400_000;
 const formatter=new Intl.DateTimeFormat('en-GB',{timeZone:REPLY_TIME_ZONE,hourCycle:'h23',year:'numeric',month:'2-digit',day:'2-digit',hour:'2-digit',minute:'2-digit',second:'2-digit'});
 
 function shanghaiParts(nowMs=Date.now()){
@@ -13,20 +16,19 @@ export function replyWindowState(nowMs=Date.now(),{overrideDates=[]}={}){
   const p=shanghaiParts(nowMs),localDate=`${p.year}-${p.month}-${p.day}`;
   const pad=n=>String(n).padStart(2,'0');
   const localTime=`${pad(p.hour)}:${pad(p.minute)}:${pad(p.second)}`;
-  const seconds=p.hour*3600+p.minute*60+p.second,cutoff=seconds>=24*3600-30;
+  const seconds=p.hour*3600+p.minute*60+p.second;
   const override=overrideDates.includes(localDate);
-  const allowed=override?!cutoff:replySegment(seconds)!==null;
-  return {allowed,timezone:REPLY_TIME_ZONE,localDate,localTime,reason:override?(allowed?'date_override':'cutoff'):allowed?'open':cutoff?'cutoff':'closed',...(override?{allDay:true,overrideDate:localDate}:{})};
+  // Preserve the one-off full-day override's original cutoff.
+  const allowed = override ? seconds < 24 * 3600 - 30 : inNightShift(seconds);
+  return {allowed,timezone:REPLY_TIME_ZONE,localDate,localTime,reason:override?(allowed?'date_override':'cutoff'):allowed?'open':'closed',...(override?{allDay:true,overrideDate:localDate}:{})};
 }
 
 export function createReplySchedule({now=Date.now,overrideDates=[]}={}){
   return Object.freeze({isAllowed:()=>replyWindowState(now(),{overrideDates}).allowed,state:()=>replyWindowState(now(),{overrideDates})});
 }
 
-function replySegment(seconds){
-  if(seconds>=7*3600&&seconds<9*3600)return 'morning';
-  if(seconds>=18*3600&&seconds<24*3600-30)return 'evening';
-  return null;
+function inNightShift(seconds) {
+  return seconds !== null && (seconds >= eveningStart || seconds < morningEnd);
 }
 
 function clockSeconds(value){
@@ -37,22 +39,34 @@ function clockSeconds(value){
   return hour*3600+minute*60+second;
 }
 
-export function sidebarTimeInReplyWindow(value,currentLocalTime=null){
-  const seconds=clockSeconds(value);
-  if(seconds===null)return false;
-  const segment=replySegment(seconds);
-  if(segment===null)return false;
-  if(currentLocalTime===null)return true;
-  const currentSeconds=clockSeconds(currentLocalTime);
-  return currentSeconds!==null&&replySegment(currentSeconds)===segment;
+// A date-only label is a candidate for reading the native timestamp, never
+// enough to authorize a takeover or submission on its own.
+export function sidebarTimeInReplyWindow(value, currentLocalTime = null, { localDate, allDay } = {}) {
+  const seconds = clockSeconds(value);
+  if (currentLocalTime === null) return inNightShift(seconds);
+  const current = clockSeconds(currentLocalTime);
+  if (allDay) return seconds !== null && current !== null && seconds <= current;
+  if (!inNightShift(current)) return false;
+  if (seconds !== null) {
+    return seconds >= eveningStart || (current < morningEnd && seconds < morningEnd);
+  }
+  if (current >= morningEnd || !localDate) return false;
+  const label = String(value || '').trim();
+  if (label === '昨天') return true;
+  const date = /^(\d{1,2})\/(\d{1,2})$/.exec(label);
+  if (!date) return false;
+  const yesterday = new Date(Date.parse(localDate + 'T00:00:00Z') - dayMs);
+  return Number(date[1]) === yesterday.getUTCMonth() + 1 && Number(date[2]) === yesterday.getUTCDate();
 }
 
-export function replyWindowStartMs(nowMs=Date.now(),options={}){
-  if(!Number.isFinite(nowMs))return null;
-  const current=replyWindowState(nowMs,options);
-  if(!current.allowed)return null;
-  const hour=current.allDay===true?'00':clockSeconds(current.localTime)<9*3600?'07':'18';
-  return Date.parse(`${current.localDate}T${hour}:00:00+08:00`);
+export function replyWindowStartMs(nowMs = Date.now(), options = {}) {
+  if (!Number.isFinite(nowMs)) return null;
+  const current = replyWindowState(nowMs, options);
+  if (!current.allowed) return null;
+  const midnight = Date.parse(current.localDate + 'T00:00:00+08:00');
+  if (current.allDay) return midnight;
+  const startToday = midnight + eveningStart * 1000;
+  return nowMs < startToday ? startToday - dayMs : startToday;
 }
 
 export function platformTimeInReplyWindow(platformTimeMs,nowMs=Date.now(),options={}){
