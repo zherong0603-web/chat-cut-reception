@@ -238,7 +238,27 @@ export function createNativeReceiptReader({accountId,card=DEFAULT_CARD,nativeRec
       senderId:String(message.sender_id),receiverId:String(message.receiver_id),direction:'OUTBOUND',nativeId};
   }
 
-  function observedTemplate(uid) {
+  // Only rank already observed requests. A better range never counts as a receipt.
+  function newestConversationTime(rows, uid, receivedAtMs) {
+    let newest = 0;
+    for (const row of rows) {
+      const m = row?.sixin_message;
+      if (!m || !nativeMessageBelongsToIntent(m.id, {accountId, conversationId:uid}) ||
+          row.message_extension?.customer_user_id !== uid) continue;
+      const outbound = m.sender_id === accountId && m.receiver_id === uid;
+      const inbound = m.sender_id === uid && m.receiver_id === accountId;
+      if ((!inbound && !outbound) || (m.direction != null && m.direction !== (outbound ? 'OUTBOUND' : 'INBOUND'))) continue;
+      if (typeof m.created_at !== 'number' && typeof m.created_at !== 'string') continue;
+      const at = Number(m.created_at);
+      if (Number.isSafeInteger(at) && at <= receivedAtMs && at > newest) newest = at;
+    }
+    return newest;
+  }
+
+  function observedTemplate(uid, previous) {
+    const narrow = previous?.coverage?.queryShape === 'other' && previous.coverage.returnedRows <= 1;
+    let bestTime = previous?.newestTime ?? 0;
+    let wider = null;
     let fallback = null;
     for (let i = nativeRecords.length - 1; i >= 0; i--) {
       const record = nativeRecords[i];
@@ -247,11 +267,26 @@ export function createNativeReceiptReader({accountId,card=DEFAULT_CARD,nativeRec
       const scope = nativeHistoryRequestScope(record.request, uid);
       if (!scope) continue;
       const template = { url: scope.url, request: record.request };
-      const params = new URL(scope.url).searchParams;
-      if (params.size === 2 && /^[1-9][0-9]*$/.test(params.get('limit') ?? '')) return template;
-      fallback ??= template;
+      if (!narrow) {
+        const params = new URL(scope.url).searchParams;
+        if (params.size === 2 && /^[1-9][0-9]*$/.test(params.get('limit') ?? '')) return template;
+        fallback ??= template;
+        continue;
+      }
+      if (record.request === previous.requestRef.deref()) {
+        fallback = template;
+        continue;
+      }
+      if (!Number.isFinite(record.requestStartedAtMs) ||
+          !Number.isFinite(record.receivedAtMs) || record.requestStartedAtMs < now() - 30_000 ||
+          record.requestStartedAtMs > record.receivedAtMs || record.receivedAtMs > now()) continue;
+      const newest = newestConversationTime(record.body.data.messages, uid, record.receivedAtMs);
+      if (newest > bestTime) {
+        bestTime = newest;
+        wider = template;
+      }
     }
-    return fallback;
+    return wider ?? fallback;
   }
 
   function groupKey(intent, startedAtMs, receiptGroupId) {
@@ -291,8 +326,8 @@ export function createNativeReceiptReader({accountId,card=DEFAULT_CARD,nativeRec
     }
     if(group.requests.size>=2)return {status:'pending',reason:'native_history_attempt_limit'};
     if(group.requests.size>0&&now()<group.secondReadAtMs)return {status:'pending',reason:'native_history_backoff',retryAfterMs:group.secondReadAtMs-now()};
-    const template=observedTemplate(uid);if(!template)return {status:'pending',reason:'native_history_template_unavailable'};
-    const flight={id:++nextRequestId,requestStartedAtMs:null,requiredStartedAtMs:startedAtMs,promise:null,reservedAtMs:now(),finishedAtMs:null,httpStatus:null,result:null};
+    const template=observedTemplate(uid,group.requests.values().next().value);if(!template)return {status:'pending',reason:'native_history_template_unavailable'};
+    const flight={id:++nextRequestId,requestRef:new WeakRef(template.request),requestStartedAtMs:null,requiredStartedAtMs:startedAtMs,promise:null,reservedAtMs:now(),finishedAtMs:null,httpStatus:null,result:null};
     group.requests.set(flight.id,flight);inFlight.set(uid,flight);
     flight.promise=(async()=>{
       let response, stage='headers';
@@ -315,6 +350,7 @@ export function createNativeReceiptReader({accountId,card=DEFAULT_CARD,nativeRec
         const body=await withinBudget(response.json(),deadlineMs),observedAtMs=now();
         if(!isActive())return finish('transport_closed',{status:'pending',reason:'native_transport_closed'});
         const responseOk=validEnvelope(body);
+        if (responseOk) flight.newestTime = newestConversationTime(body.data.messages, uid, observedAtMs);
         flight.coverage=responseOk?summarizeNativeHistory(body.data.messages,intent,template.url,observedAtMs):null;
         nativeRecords.push({status:httpStatus,body,queryUserIds:[uid],responseOk,requestStartedAtMs:flight.requestStartedAtMs,
           receivedAtMs:observedAtMs,source:'native_history_get',historyCoverage:flight.coverage});

@@ -347,3 +347,74 @@ test('malformed receipt objects never interrupt verification',()=>{
   const reader=createNativeReceiptReader({accountId,card:null,nativeRecords:[observedRecord(rows,now)]});
   assert.equal(reader.peekReceipt(intent('text'),{startedAtMs:now-100}).serverStatus,'pending');
 });
+
+test('a second narrow read uses a recent same-customer history that covered newer messages', async () => {
+  const base = Date.now();
+  const narrow = historyUrl + '&opaque_cursor=narrow';
+  const recent = historyUrl + '&opaque_cursor=recent';
+  const old = nativeRow('text', base - 8000, 'old');
+  const newer = nativeRow('text', base - 2000, 'newer');
+  const f = await fixture(async url => ({
+    status: () => 200,
+    json: async () => envelope(url === recent ? [nativeRow('card', base - 20)] : [old]),
+  }));
+  try {
+    f.addTemplate({url: recent});
+    f.browser.nativeRecords.at(-1).body = envelope([old, newer]);
+    f.addTemplate({url: historyUrl.replace(uid, 'cccccccccccccccccccccccc')});
+    f.addTemplate({url: narrow});
+    const receipt = await f.browser.waitForReceipt(intent('card'), {startedAtMs:base-100,timeoutMs:500});
+    assert.deepEqual(f.requests.map(r => r.url), [narrow, recent]);
+    assert.equal(receipt.serverStatus, 'confirmed');
+    assert.equal(receipt.nativeId, 'id_' + accountId + '.' + uid + '.card');
+  } finally { await f.close(); }
+});
+
+test('a narrow read never borrows a different customer, stale or unrelated history', async () => {
+  const base = Date.now();
+  const narrow = historyUrl + '&opaque_cursor=narrow';
+  const old = nativeRow('text', base - 8000, 'old');
+  const f = await fixture(async () => ({status: () => 200, json: async () => envelope([old])}));
+  try {
+    for (const variant of ['foreign', 'wrong-sender', 'stale']) {
+      const url = historyUrl + '&opaque_cursor=' + variant;
+      f.addTemplate({url:variant==='foreign' ? url.replace(uid,'cccccccccccccccccccccccc') : url});
+      const record = f.browser.nativeRecords.at(-1);
+      const row = nativeRow('text', base - 2000, variant);
+      if (variant==='wrong-sender') row.sixin_message.sender_id='cccccccccccccccccccccccc';
+      if (variant==='stale') {
+        record.requestStartedAtMs -= 120000;
+        record.receivedAtMs -= 120000;
+      }
+      record.body = envelope([old,row]);
+    }
+    f.addTemplate({url:narrow});
+    const receipt = await f.browser.waitForReceipt(intent('card'), {startedAtMs:base-100,timeoutMs:500});
+    assert.deepEqual(f.requests.map(r=>r.url),[narrow,narrow]);
+    assert.equal(receipt.serverStatus,'pending');
+  } finally { await f.close(); }
+});
+
+test('a late unscoped or stale template cannot displace the first narrow request', async () => {
+  const base = Date.now(), narrow = historyUrl + '&opaque_cursor=first';
+  const old = nativeRow('text', base - 8000, 'old');
+  const f = await fixture(async (_url, _opts, n) => {
+    if (n === 1) {
+      f.addTemplate({url:historyUrl + '&opaque_cursor=different-account'});
+      const foreign = nativeRow('text', base - 2000, 'unrelated');
+      foreign.sixin_message.sender_id = 'cccccccccccccccccccccccc';
+      f.browser.nativeRecords.at(-1).body = envelope([foreign]);
+      f.addTemplate();
+      const stale = f.browser.nativeRecords.at(-1);
+      stale.receivedAtMs -= 120000;
+      stale.requestStartedAtMs -= 120000;
+    }
+    return {status:()=>200, json:async()=>envelope([old])};
+  });
+  try {
+    f.addTemplate({url:narrow});
+    const receipt = await f.browser.waitForReceipt(intent('text'), {startedAtMs:base-100,timeoutMs:500});
+    assert.deepEqual(f.requests.map(r=>r.url),[narrow,narrow]);
+    assert.equal(receipt.serverStatus,'pending');
+  } finally { await f.close(); }
+});
