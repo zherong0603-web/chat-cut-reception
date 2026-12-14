@@ -63,15 +63,21 @@ export function createOrchestrator(deps) {
   for (const key of required) if (!deps[key]) throw new TypeError('missing_dependency_' + key);
   const state = { baselineReady: false, lastWindowAllowed: null, seen: new Map(), replyCheckAt: new Map(), takeoverRetryAt: new Map(), sourceRechecks: new Map(), contactFailureUntil: new Map(), processing: false, contactCursor: 0, nextContactScanAt: 0 };
   const fingerprint=row=>JSON.stringify([row.time??null,row.preview??'',row.statusTags||[],row.statusText||'']);
-  const sourceRecheckFor=row=>{const item=state.sourceRechecks.get(row.uid);return item?.fingerprint===fingerprint(row)?item:null;};
+  const liveRowKey = row => JSON.stringify([row.time ?? null, row.preview ?? '']);
+  const sourceRecheckFor = row => {
+    const item = state.sourceRechecks.get(row.uid);
+    if (!item) return null;
+    if (Number.isFinite(item.liveSinceMs)) return item.liveKey === liveRowKey(row) ? item : null;
+    return item.fingerprint === fingerprint(row) ? item : null;
+  };
   const sourceRecheckDue=row=>{const item=sourceRecheckFor(row);return !item||clock()>=item.nextAt;};
   const contactReady=row=>clock()>=(state.contactFailureUntil.get(row.uid)||0)&&(!sourceRecheckFor(row)||sourceRecheckFor(row).attempts>=3);
   const deferContact=row=>state.contactFailureUntil.set(row.uid,clock()+300_000);
   const completeContactCheck=row=>sourceRecheckFor(row)?deferContact(row):state.contactFailureUntil.delete(row.uid);
   const recordSourceResult=(row,result)=>{
-    if(result.state==='outside_inbound_reply_window'||result.reason==='awaiting_new_contact_question'){
+    if(result.state==='outside_inbound_reply_window'||result.reason==='awaiting_new_contact_question'||Number.isFinite(result.liveSinceMs)){
       const attempts=Math.min((sourceRecheckFor(row)?.attempts||0)+1,3);
-      state.sourceRechecks.set(row.uid,{fingerprint:fingerprint(row),attempts,nextAt:clock()+(attempts===1?250:attempts===2?1000:300_000)});
+      state.sourceRechecks.set(row.uid,{fingerprint:fingerprint(row),attempts,liveSinceMs:result.liveSinceMs,liveKey:liveRowKey(row),nextAt:clock()+(attempts===1?250:attempts===2?1000:300_000)});
       if(attempts>=3)deferContact(row);
     }else if(state.sourceRechecks.delete(row.uid))state.contactFailureUntil.delete(row.uid);
     return result;
@@ -168,11 +174,45 @@ export function createOrchestrator(deps) {
       if (contactOnly && !cardClickCandidate && !sidebarLeadOnly() && priorState === ConversationState.CONTACT_OBTAINED) {
         return { state: ConversationState.CONTACT_OBTAINED, skipped: 'contact_already_handed_off' };
       }
-      let scope = await deps.selectConversation(row.uid);
+      const loading = () => {
+        // The sidebar timestamps are whole seconds. Never cross startup or shift boundaries.
+        const sameSecond = Number.isFinite(liveSinceMs) &&
+          new Date(liveSinceMs + 8 * 3600_000).toISOString().slice(11,19) === row.time;
+        const since = sameSecond ? Math.max(startedAt, Math.floor(liveSinceMs / 1000) * 1000) : liveSinceMs;
+        return {skipped:true, reason:'awaiting_live_conversation', liveSinceMs:since};
+      };
+      const recovering = !contactOnly && Number.isFinite(liveSinceMs) &&
+        Number.isFinite(state.sourceRechecks.get(row.uid)?.liveSinceMs);
+      const loadFailed = error => ['target_message_dom_not_hydrated','conversation_messages_not_hydrated'].includes(error?.message);
+      let scope;
+      try {
+        scope = await deps.selectConversation(row.uid);
+      } catch (error) {
+        // No send has started. Retry the whole live row, not just its takeover button.
+        if (!contactOnly && Number.isFinite(liveSinceMs) && loadFailed(error)) return loading();
+        throw error;
+      }
       let scopeReadAtMs = clock();
       const firstReadAt = scopeReadAtMs;
       let firstProfileWeCom = false;
       if (!scope || scope.accountId !== deps.accountId || scope.conversationId !== row.uid) throw new Error('selected_scope_mismatch');
+      // Loading can finish on a stale snapshot, or after an operator has answered.
+      const recoveryCheck = () => {
+        if (!recovering) return null;
+        const last = sourceMessages(scope).at(-1);
+        if (!last || !Number.isFinite(last.platformTimeMs) || last.platformTimeMs < liveSinceMs ||
+            last.platformTimeMs > scopeReadAtMs || !last.nativeId ||
+            new Date(last.platformTimeMs + 8 * 3600_000).toISOString().slice(11,19) !== row.time) return loading();
+        const preview = normalizeText(row.preview || '').replace(/^\[超时未回复\]\s*/, '');
+        if (!preview || preview !== normalizeText(last.text)) return loading();
+        const answered = scope.messages.some(m => m.direction === 'right' && m.type === 'TEXT' &&
+          !m.system && !m.ai && m.platformTimeMs >= last.platformTimeMs);
+        const submitted = deps.store.getLatestTextSubmissionAt(scope.accountId,scope.conversationId);
+        if (answered || submitted >= last.platformTimeMs) return {skipped:true, reason:'reply_already_present', liveSinceMs};
+        return null;
+      };
+      const skipRecovery = recoveryCheck();
+      if (skipRecovery) return skipRecovery;
       const refreshContactEvidence = () => {
         const saved = deps.store.getContactEvidence(scope.accountId, scope.conversationId);
         firstProfileWeCom = initial.knownAt === null && saved.wecomAt !== null &&
@@ -379,9 +419,21 @@ export function createOrchestrator(deps) {
       let probeAtMs=Math.min(turn?.quietUntilMs ?? 0,clock()+250);
       while (turn && probeAtMs > clock()) {
         await sleep(probeAtMs - clock());
-        scope = await deps.selectConversation(row.uid);
+        try { scope = await deps.selectConversation(row.uid); }
+        catch (error) {
+          if (!recovering || !loadFailed(error)) throw error;
+          if (!firstProfileWeCom || !pendingQuestion || stopping() || !replyWindow().allowed) return loading();
+          // Keep the first handoff in scope for one last read, without replaying any send.
+          try { scope = await deps.selectConversation(row.uid); }
+          catch (retryError) {
+            if (loadFailed(retryError)) return loading();
+            throw retryError;
+          }
+        }
         scopeReadAtMs = clock();
         if (!scope || scope.accountId !== deps.accountId || scope.conversationId !== row.uid) throw new Error('selected_scope_mismatch');
+        const stopRecovery = recoveryCheck();
+        if (stopRecovery) return stopRecovery;
         if (scopeBehindSidebar()) return noContactQuestion();
         if(!ingestVisible())break;
         probeAtMs=Math.min(turn?.quietUntilMs ?? clock(),clock()+250);
@@ -603,7 +655,8 @@ export function createOrchestrator(deps) {
     });
     for (const row of candidates) {
       try {
-        const result=recordSourceResult(row,await processRow(row,{liveSinceMs}));
+        const since = sourceRecheckFor(row)?.liveSinceMs ?? liveSinceMs;
+        const result=recordSourceResult(row,await processRow(row,{liveSinceMs:since}));
         state.seen.set(row.uid,fingerprint(row));
         if(row.needsReply===true)state.replyCheckAt.set(row.uid,clock()+1000);
         if (result.skipped) continue;

@@ -991,3 +991,84 @@ test('contact request during the short reread cannot select a personal card', as
     fs.rmSync(f.dir, { recursive: true, force: true });
   }
 });
+
+for (const recover of ['current','old','already-added','older-this-shift','manual','label','late-question','changed-preview','empty','manual-reread','manual-preview','manual-overdue','fresh-preview','changed-stale','short-lag','double-load']) {
+  test('a live conversation that failed to load resumes normal processing: '+recover, async t => {
+    const f = scheduledNativeFixture({preview:'美国仓怎么报价？'});
+    f.scope.messages[0].text = '美国仓怎么报价？';
+    t.after(() => { f.store.close(); fs.rmSync(f.dir,{recursive:true,force:true}); });
+    let now = f.now, attempts = 0;
+    const row = f.rows.pop();
+    row.needsReply = false;
+    const handoff = ['already-added','label','late-question','short-lag','double-load'].includes(recover);
+    const expectText = ['current','empty','fresh-preview'].includes(recover) || handoff;
+    if (recover === 'old') f.scope.messages[0].platformTimeMs -= 86400000;
+    if (recover === 'older-this-shift') f.scope.messages[0].platformTimeMs -= 60000;
+    const answered = {...f.scope,messages:[...f.scope.messages,{
+      nativeId:'jarvis-msg-'+u1+'.'+accountId+'.other',type:'TEXT',direction:'right',
+      text:'报价已发给您',platformTimeMs:now+110,isCustomerText:false,
+    }]};
+    const o = createOrchestrator({...f.o.deps, now:()=>now, sleep:async ms=>{now+=ms;},
+      replySchedule:createReplySchedule({now:()=>now}),
+      selectConversation:async () => {
+        if (++attempts === 1) throw new Error(recover==='empty' ? 'conversation_messages_not_hydrated' : 'target_message_dom_not_hydrated');
+        if (recover==='double-load' && attempts===3) throw new Error('conversation_messages_not_hydrated');
+        if (recover==='late-question' && attempts===2)
+          return {...f.scope,messages:[{...f.scope.messages[0],platformTimeMs:f.now-86400000}]};
+        if (['manual','manual-preview','manual-overdue'].includes(recover) || (recover==='manual-reread' && attempts>=3)) return answered;
+        return f.scope;
+      },
+      readContacts:async()=>handoff || recover==='changed-preview'
+        ? [{accountId,conversationId:u1,kind:'wecom_added',value:'已添加企微',source:'profile',verified:true}] : [],
+    });
+    await o.pollOnce();
+    if (recover==='short-lag') {
+      now += 200;
+      await o.pollOnce();
+    }
+    f.rows.push(row);
+    now += 100;
+    await o.pollOnce();
+    assert.equal(f.state.calls.length,0);
+    now += 200;
+    await o.pollOnce();
+    const beforeRetry = attempts;
+    if (recover==='label') row.statusTags=['接待中'];
+    if (recover==='manual-preview') row.preview='报价已发给您';
+    if (recover==='manual-overdue') row.needsReply=true;
+    if (['changed-preview','changed-stale','fresh-preview'].includes(recover)) row.preview='另一个问题';
+    if (recover==='fresh-preview') {
+      f.scope.messages[0].text=row.preview;
+      f.scope.messages[0].platformTimeMs=f.now+500;
+    }
+    now += ['manual-reread','double-load'].includes(recover) ? 100 : 950;
+    await o.pollOnce();
+    now += 1100;
+    await o.pollOnce();
+    assert.equal(f.state.calls.filter(c=>c==='text-send').length,expectText?1:0);
+    assert.equal(f.state.calls.filter(c=>c==='card-send').length,expectText&&!handoff?1:0);
+    assert.equal(beforeRetry,1);
+  });
+}
+
+for (const preview of ['不要再联系','日本做吗','对方通过广告进入私信']) {
+  test('entry-only recovery checks the live sidebar before acquisition: '+preview, async t => {
+    const f = scheduledNativeFixture({preview,entry:true});
+    t.after(() => { f.store.close(); fs.rmSync(f.dir,{recursive:true,force:true}); });
+    const row=f.rows.pop();
+    let now=f.now, first=true;
+    const o=createOrchestrator({...f.o.deps, now:()=>now,sleep:async ms=>{now+=ms;},
+      replySchedule:createReplySchedule({now:()=>now}),
+      selectConversation:async()=>{
+        if (first) { first=false; throw new Error('target_message_dom_not_hydrated'); }
+        return f.scope;
+      }});
+    await o.pollOnce();
+    f.rows.push(row);
+    await o.pollOnce();
+    now+=1100;
+    await o.pollOnce();
+    assert.deepEqual(f.state.calls.filter(c=>c.endsWith('-send')),
+      preview==='对方通过广告进入私信' ? ['text-send','card-send'] : []);
+  });
+}
