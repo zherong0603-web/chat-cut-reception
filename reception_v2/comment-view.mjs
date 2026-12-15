@@ -10,7 +10,7 @@ export function matchesRemoval(previous,account,req,item) {
      req.remove.parentId!==item.parentId || req.remove.replyId!==item.replyId ||
      !/^[a-f0-9]{24}$/.test(item.parentId) || !/^[a-f0-9]{24}$/.test(item.replyId) ||
      item.parentId===item.replyId || item.body===item.active || !item.body.endsWith(item.active))) return false;
-  if (!req.remove || !['advertisement','negative'].includes(req.remove.kind) ||
+  if (!req.remove || req.remove.kind !== 'advertisement' ||
       req.accountId!==account.accountId || previous.accountId!==account.accountId ||
       previous.accountName!==account.accountName || !account.accountName ||
       previous.error || !previous.key || previous.key!==req.remove.batch ||
@@ -74,6 +74,8 @@ async function removeReviewed(page,modal,thread,account,req,item,check) {
 
 const endpoint = 'https://sxt.xiaohongshu.com/im/potentialCustomers';
 export async function readComments(session, account, req) {
+  // Keep production comments intact while the moderation workflow is under test.
+  if (req?.remove) return {error:'removal_paused'};
   const {page:inbox,context} = session;
   const inboxReady = async () => !inbox.isClosed() && await inbox.evaluate(()=>document.visibilityState === "visible") &&
     acceptsAccountTitle(await inbox.title(),account.accountName);
@@ -260,9 +262,18 @@ export function followEvidence(account,item,history) {
   return {key,delivered,stamp:followHash([key,item.active,item.title,lines])};
 }
 
+// A second safeguard for obvious support requests after the operator's context review.
+export function assertFollowAllowed(mode, text) {
+  if(mode==='inspect') return;
+  const normalized=text.normalize('NFKC').replace(/\s+/gu,'');
+  if(/投诉|差评|维权|索赔|要求退款|售后纠纷|发错货|丢件|货丢了|弄丢|不赔付|拒赔|还没收到|未收到货|没人处理|不理我|没人回复|客服不回|服务太差|服务很差|扣货不发/.test(normalized))
+    throw Error('manual_service_required');
+}
+
 async function followOne({page,row,modal,thread,close,account,req,item,check}) {
   const {uid,noteId,position,active,body,title}=item;
   const {mode,batch}=req.follow;
+  assertFollowAllowed(mode,active);
   if(!['6194e71e000000001000ea2c','66879fef000000001c002839'].includes(account.accountId) || req.remove || !noteId || req.follow.noteId!==noteId || req.details.length!==1 ||
      await row.count()!==1 || position!=='回复评论(1/1)' || active!==body ||
      active.includes('已回复') || active.includes('作者') || active.split('\n')[0]===account.accountName)
@@ -290,6 +301,7 @@ async function followOne({page,row,modal,thread,close,account,req,item,check}) {
   };
   const {ev,raw}=await read();
   if(mode!=='inspect'){
+    assertFollowAllowed(mode,raw);
     const health=JSON.parse(fs.readFileSync(path.join(account.runtimeDir,'reception-v2-health.json'),'utf8'));
     if(health.account_id!==account.accountId || !health.running || health.active_uid===uid || health.error ||
        !(Date.now()-Date.parse(health.last_successful_sidebar_read_at)<15000) ||

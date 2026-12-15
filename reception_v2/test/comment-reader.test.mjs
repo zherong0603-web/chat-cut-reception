@@ -40,6 +40,7 @@ test('remove only one fresh exact reply from the verified account',()=>{
   const old={...a,key:randomUUID(),at:new Date().toISOString(),details:[item]};
   const req={accountId:a.accountId,details:[item.uid],remove:{batch:old.key,noteId:item.noteId,kind:'advertisement'}};
   assert.ok(matchesRemoval(old,a,req,item));
+  assert.ok(!matchesRemoval(old,a,{...req,remove:{...req.remove,kind:'negative'}},item));
   for(const change of [{body:'parent or child'}, {noteId:null}, {uid:'x'}, {active:'edited'}, {title:'other'}, {position:'回复评论(1/2)'}])
     assert.ok(!matchesRemoval(old,a,req,{...item,...change}));
   for(const patch of [{accountId:'other'},{accountName:'wrong'},{at:'2001-01-01'}, {details:[item,item]}, {key:randomUUID()}])
@@ -70,4 +71,26 @@ test('only verified relevant outbound qualifies, never a system greeting or anot
   assert.ok(!followEvidence(account,item,h.replace('AI小助手','系统')).delivered);
   for(const text of [h.replace('buyer','other'),h.replace('note','other'),h.replace('question','other'),h+'发送失败',h+'已留资'])
     assert.throws(()=>followEvidence(account,item,text));
+});
+
+import {requestScan} from '../comment-reader.mjs';
+test('P2 blocks all removals before the queue or browser, even on a mixed request', async()=>{
+  for(const accountId of ['A','B']){
+    for(const remove of [{kind:'negative'}, {kind:'advertisement'}, {kind:'advertisement',parentId:'a'.repeat(24),replyId:'b'.repeat(24)}]){
+      const req={accountId,remove,follow:{mode:'inspect'}};
+      const result=await readComments(null,{accountId},req);
+      assert.equal(result.error,'removal_paused');
+      await assert.rejects(requestScan(null,accountId,[],remove),/removal_paused/);
+    }
+  }
+});
+
+import {assertFollowAllowed} from '../comment-view.mjs';
+test('explicit complaints stay available for review without sales replies',()=>{
+  for(const text of ['我要投诉','货丢了，还能报价吗','上次仓库发错货，找我报价','差评','一直不赔付','包裹还没收到','客服一直不理我']){
+    assert.doesNotThrow(()=>assertFollowAllowed('inspect',text));
+    for(const mode of ['private','public'])
+      assert.throws(()=>assertFollowAllowed(mode,text),/manual_service_required/);
+  }
+  assert.doesNotThrow(()=>assertFollowAllowed('private','有售后服务吗？怎么报价？'));
 });

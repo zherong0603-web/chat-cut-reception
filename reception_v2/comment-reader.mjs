@@ -43,6 +43,8 @@ export function startCommentReader(account, browser, isStopping) {
 }
 
 export async function requestScan(runtimeDir, accountId, details = [], remove = null, follow = null) {
+  // Keep production comments intact while the moderation workflow is under test.
+  if (remove) throw new Error('removal_paused');
   const health = readHealth(runtimeDir);
   if (!health?.running || health.account_id !== accountId ||
       !(Date.now()-Date.parse(health.last_successful_sidebar_read_at)<15000)) throw new Error('unhealthy_reception');
@@ -82,7 +84,7 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
   } else if (details[0]==='--remove') {
     const [,batch,uid,noteId,kind]=details;
     if(details.length!==5 || !/^[0-9a-f-]{36}$/.test(batch) || !/^[a-f0-9]{24}$/.test(uid) ||
-       !/^[a-f0-9]{24}$/.test(noteId) || !['advertisement','negative'].includes(kind)) throw new Error('invalid_removal');
+       !/^[a-f0-9]{24}$/.test(noteId) || kind !== 'advertisement') throw new Error('invalid_removal');
     const result=await requestScan(runtimeDir,id,[uid],{batch,noteId,kind});
     if(result.removed!==true) throw new Error('removal_not_verified');
     console.log(JSON.stringify(result));
