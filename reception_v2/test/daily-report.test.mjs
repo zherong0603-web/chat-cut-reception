@@ -308,3 +308,74 @@ test('night handoff keeps one actionable row per customer and private details in
     }
   } finally {fs.rmSync(dir,{recursive:true,force:true});}
 });
+
+test('shift timeline separates arrivals, questions, verified sends and observed addition by account',()=>{
+  const {db,evening,endMs}=fixture();
+  try {
+    const accountId='a'.repeat(24), accountName='示例完整名称';
+    const morning=endMs+7*3600000;
+    db.exec('ALTER TABLE outbox ADD COLUMN submitted_at_ms INTEGER');
+    const user='4'.repeat(24);
+    const event=db.prepare('INSERT INTO events VALUES(?,?,?,?,?,?,?)');
+    event.run(accountId,user,'e1','NEW_VISITOR',morning,morning+20,'{}');
+    event.run(accountId,user,'e2','NEW_VISITOR',morning+10,morning+20,'{}');
+    event.run('other',user,'m2','CUSTOMER_MESSAGE',morning+500,morning+520,'{}');
+    const contact=db.prepare('INSERT INTO contacts VALUES(?,?,?,?,?,?)');
+    contact.run(accountId,user,'wecom_added','profile',1,morning+5000);
+    contact.run(accountId,'outside','wecom_added','profile',1,morning+15000);
+    contact.run(accountId,'bad','wecom_added','sidebar',1,morning+20000);
+    db.prepare('INSERT INTO turns VALUES(?,?,?,?)').run('t3',accountId,user,morning);
+    db.exec("INSERT INTO turn_inbound_events VALUES('t3','e1')");
+    const receipt={verified:true,serverStatus:'confirmed',accountId,conversationId:user,senderId:accountId,receiverId:user,
+      direction:'OUTBOUND',nativeId:'id_'+accountId+'.'+user+'.1',observedAtMs:morning+3800,platformTimeMs:morning+3100,type:'TEXT',content:'hello'};
+    const send=db.prepare('INSERT INTO outbox VALUES(?,?,?,?,?,?,?,?,?,?,?)');
+    send.run('o4','t3',accountId,user,'text','sent',JSON.stringify(receipt),new Date(morning+10).toISOString(),morning+3800,'hello',morning+3000);
+    send.run('o5','t3',accountId,user,'card','sent',JSON.stringify({...receipt,type:'CARD',cardTitle:'wrong'}),new Date(morning+20).toISOString(),morning+3800,null,morning+3000);
+    const report=buildDailyReport(db,{accountId,accountName,card:{title:'correct'},date:'2026-11-10'});
+    const [night,dawn,early]=report.timeline;
+    assert.equal(night.rows.filter(r=>r.opened).length,3);
+    assert.equal(dawn.rows.length,0);
+    assert.equal(early.rows.length,2);
+    const r=early.rows[0];
+    assert.equal(r.entry,'07:00:00.000');
+    assert.equal(r.opened,null);
+    assert.equal(r.wecomObserved,'07:00:05.000');
+    assert.equal(r.first.elapsedMs,3100);
+    assert.equal(r.card,null);
+    assert.equal(early.rows[1].entry,null);
+    assert.equal(early.rows[1].wecomObserved,'07:00:15.000');
+    assert.equal(report.morning.leads.wecom_added_customers,1);
+    assert.ok(!JSON.stringify(report.timeline).includes(user));
+    const md=renderDailyReport(report);
+    assert.match(md,/示例完整名称/);
+    assert.match(md,/07:00:03.100（3.100 秒）/);
+    assert.match(md,/07:00:05.000/);
+    assert.match(md,/凌晨.*00:00 至 07:00/);
+  } finally { db.close(); }
+});
+
+test('a returning customer can have a verified card after midnight without an earlier entry',()=>{
+  const {db,endMs}=fixture();
+  try {
+    db.exec('ALTER TABLE outbox ADD COLUMN submitted_at_ms INTEGER');
+    const accountId='a'.repeat(24),user='7'.repeat(24),opened=endMs-500;
+    const event=db.prepare('INSERT INTO events VALUES(?,?,?,?,?,?,?)');
+    event.run(accountId,user,'return','CUSTOMER_MESSAGE',opened,opened+80,'{}');
+    event.run(accountId,user,'later','NEW_VISITOR',opened+300,opened+320,'{}');
+    db.prepare('INSERT INTO turns VALUES(?,?,?,?)').run('returning',accountId,user,opened);
+    db.exec("INSERT INTO turn_inbound_events VALUES('returning','return')");
+    const receipt={verified:true,serverStatus:'confirmed',accountId,conversationId:user,senderId:accountId,receiverId:user,
+      direction:'OUTBOUND',nativeId:'id_'+accountId+'.'+user+'.1',observedAtMs:endMs+1100,platformTimeMs:endMs+1000,type:'CARD',cardTitle:'correct'};
+    db.prepare('INSERT INTO outbox VALUES(?,?,?,?,?,?,?,?,?,?,?)').run('o6','returning',accountId,user,'card','sent',
+      JSON.stringify(receipt),new Date(endMs+300).toISOString(),endMs+1100,null,endMs+300);
+    const report=kind=>buildDailyReport(db,{accountId,accountName:'example',card:{title:'correct',kind},date:'2026-11-10'});
+    const current=report('wecom');
+    const rows=current.timeline[0].rows.filter(r=>r.opened==='23:59:59.500'||r.entry==='23:59:59.800');
+    assert.equal(rows.length,2);
+    assert.equal(rows[0].entry,null);
+    assert.equal(rows[0].openingCard.elapsedMs,1500);
+    assert.equal(rows[1].card,null);
+    assert.match(renderDailyReport(current),/次日 00:00:01.000（1.500 秒）/);
+    for(const kind of ['lead','personal'])assert.doesNotMatch(renderDailyReport(report(kind)),/次日 00:00:01.000/);
+  } finally { db.close(); }
+});

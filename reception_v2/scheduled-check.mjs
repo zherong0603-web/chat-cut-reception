@@ -76,7 +76,7 @@ function checkSample(file, accountId) {
   }
 }
 
-async function runDaily({runtimeDir, accountId, businessFactsPath}, now, dryRun) {
+async function runDaily({runtimeDir, accountId, accountName, card, businessFactsPath}, now, dryRun) {
   const today = localIso(now).slice(0, 10);
   if (!dryRun) {
     const marker = path.join(runtimeDir, `reception-daily-run-${today}.started`);
@@ -105,7 +105,7 @@ async function runDaily({runtimeDir, accountId, businessFactsPath}, now, dryRun)
   const db = new DatabaseSync(path.join(runtimeDir, 'reception-v2.sqlite3'), { readOnly: true });
   let report;
   try {
-    report = buildDailyReport(db, { accountId, date, health: second, facts:read(businessFactsPath), includePrivate:!dryRun });
+    report = buildDailyReport(db, { accountId, accountName, card, date, health: second, facts:read(businessFactsPath), includePrivate:!dryRun });
   } finally {
     db.close();
   }

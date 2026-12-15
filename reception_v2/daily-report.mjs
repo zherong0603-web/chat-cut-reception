@@ -120,7 +120,95 @@ function followUpList(db, accountId, start, end, facts) {
     a.observed_local.localeCompare(b.observed_local));
 }
 
-export function buildDailyReport(db,{accountId,date,health=null,facts=null,includePrivate=false}) {
+// One private, account-local clock per customer. Never export message bodies or customer IDs.
+function shiftTimeline(db, accountId, card, windows) {
+  const local = t => new Date(t+SHANGHAI_OFFSET_MS).toISOString();
+  const clock = t => local(t).slice(11,23);
+  const start=windows[0][0], end=windows.at(-1)[1];
+  const events=db.prepare(`SELECT conversation_id,event_id,type,platform_time_ms,detected_at_ms,evidence_json
+    FROM events WHERE account_id=? AND type IN ('NEW_VISITOR','CUSTOMER_MESSAGE')
+    AND platform_time_ms>=? AND platform_time_ms<? ORDER BY platform_time_ms,event_id`).all(accountId,start,end);
+  const added=new Map(db.prepare(`SELECT conversation_id,MIN(observed_at_ms) AS at FROM contacts
+    WHERE account_id=? AND source='profile' AND kind='wecom_added' AND verified=1
+    AND observed_at_ms<? GROUP BY conversation_id`).all(accountId,end).map(r=>[r.conversation_id,r.at]));
+  const byEvent=db.prepare(`SELECT o.kind,o.content,o.evidence_json,o.submitted_at_ms,o.state
+    FROM turn_inbound_events i JOIN turns t ON t.turn_id=i.turn_id
+    JOIN outbox o ON o.turn_id=t.turn_id AND o.account_id=t.account_id AND o.conversation_id=t.conversation_id
+    WHERE i.event_id=? AND t.account_id=? AND t.conversation_id=? AND o.kind IN ('text','card')
+    AND o.submitted_at_ms>=? AND o.submitted_at_ms<? ORDER BY o.submitted_at_ms`);
+  const numbers=new Map();
+  return windows.map(([from,to,label])=>{
+    const people=new Map();
+    function person(uid,at) {
+      if(!people.has(uid)) people.set(uid,{at,entry:null,questions:[],posts:[]});
+      if(!numbers.has(uid)) numbers.set(uid,numbers.size+1);
+      return people.get(uid);
+    }
+    for(const event of events) {
+      const {conversation_id:uid,platform_time_ms:at}=event;
+      if(at<from || at>=to) continue;
+      const p=person(uid,at);
+      const rows=byEvent.all(event.event_id,accountId,uid,at,end)
+        .filter(r=>r.kind==='card'||r.content!==CARD_CLICK_ACK_TEXT);
+      const posts=[];
+      for(const r of rows) {
+        if(r.state!=='sent'||(r.kind==='card'&&(!card||(card.kind&&card.kind!=='wecom')))) continue;
+        const receipt=evidence(r.evidence_json);
+        if(receipt?.verified!==true || receipt.platformTimeMs>=end ||
+          !verifyNativeHistory({accountId,conversationId:uid,kind:r.kind,content:r.content},receipt,at,r.submitted_at_ms,card)) continue;
+        posts.push({kind:r.kind,posted:receipt.platformTimeMs,confirmed:receipt.observedAtMs,submitted:r.submitted_at_ms});
+      }
+      if(event.type==='NEW_VISITOR'||p.entry!==null) p.posts.push(...posts);
+      if(event.type==='NEW_VISITOR') p.entry??=at;
+      else {
+        const first=evidence(event.evidence_json)?.first_native_observation_at_ms;
+        p.questions.push({at,entry:p.entry,card:posts.find(r=>r.kind==='card'),
+          found:Number.isFinite(first)&&first>=at&&first<=event.detected_at_ms?first:null,
+          answer:posts.find(r=>r.kind==='text'),submitted:rows.find(r=>r.kind==='text')?.submitted_at_ms});
+      }
+    }
+    for(const [uid,at] of added) if(at>=from&&at<to) person(uid,at);
+    const elapsed=(t,source)=>Number.isFinite(t)&&t>=source?
+      {at:(local(t).slice(0,10)===local(source).slice(0,10)?'':'次日 ')+clock(t),elapsedMs:t-source}:null;
+    const rows=[];
+    for(const [uid,p] of [...people].sort((a,b)=>a[1].at-b[1].at)) {
+      const earliest=kind=>p.entry===null?null:elapsed(p.posts.filter(x=>x.kind===kind&&x.posted>=p.entry)
+        .sort((a,b)=>a.posted-b.posted)[0]?.posted,p.entry);
+      const addedAt=added.get(uid);
+      const common={number:numbers.get(uid),entry:p.entry===null?null:clock(p.entry),
+        first:earliest('text'),card:earliest('card'),
+        wecomObserved:addedAt==null||addedAt>=to?null:addedAt<from?'此前已显示':clock(addedAt)};
+      const entryOnly=p.entry!==null&&!p.questions.some(q=>q.entry!==null);
+      if(!p.questions.length) rows.push({...common,opened:null});
+      for(const q of p.questions) rows.push({...common,
+        ...(q.entry===null?{entry:null,first:null,card:null}:{}),
+        opened:clock(q.at),openingCard:elapsed(q.card?.posted,q.at),found:elapsed(q.found,q.at),
+        submitted:elapsed(q.answer?.submitted??q.submitted,q.at),reply:elapsed(q.answer?.posted,q.at),
+        confirmation:elapsed(q.answer?.confirmed,q.at)});
+      if(entryOnly&&p.questions.length) rows.push({...common,opened:null});
+    }
+    return {label,rows};
+  });
+}
+
+function renderTimeline(report) {
+  if(!report.timeline) return [];
+  const stamp=x=>x?`${x.at}（${(x.elapsedMs/1000).toFixed(3)} 秒）`:'未核实';
+  const lines=[`## ${report.account_name}逐客时间表（北京时间）`,'',
+    '同一编号代表同一个人。首条文字和企微卡从进线算，回答从开口算。已加企微是首次查到的时间，实际添加时间未知。跨段回复随原消息展示。只列本班有即时发送凭据的记录，事后核实另列。未核实不等于没回。',''];
+  for(const {label,rows} of report.timeline) {
+    lines.push('### '+label,'');
+    if(!rows.length){lines.push('本地没有记录，无法核实平台总量。','');continue;}
+    lines.push('| 编号 | 进线 | 首条文字 | 企微卡 | 客户开口 | 开口后回复 | 发现已加企微 |',
+      '|---|---|---|---|---|---|---|');
+    for(const r of rows) lines.push('| '+[r.number,r.entry??'本段无记录',r.entry?stamp(r.first):'不适用',
+      r.entry?stamp(r.card):r.openingCard?'距开口 '+stamp(r.openingCard):'无记录',r.opened??'无记录',r.opened?stamp(r.reply):'不适用',r.wecomObserved??'无记录'].join(' | ')+' |');
+    lines.push('');
+  }
+  return lines;
+}
+
+export function buildDailyReport(db,{accountId,date,health=null,facts=null,includePrivate=false,accountName=null,card=null}) {
   if(!db||!accountId)throw new Error('report_database_and_account_required');
   const day = shanghaiDayRange(date);
   const midnight = day.endMs;
@@ -139,6 +227,14 @@ export function buildDailyReport(db,{accountId,date,health=null,facts=null,inclu
       morning: window(morning, end, '07:00:00-08:59:59'),
       night_shift: window(evening, end, '18:00:00-次日08:59:59'),
     };
+    if (accountName) {
+      report.account_name=accountName;
+      report.timeline=shiftTimeline(db,accountId,card,[
+        [evening,midnight,date+' 晚间 18:00 至 24:00'],
+        [midnight,morning,report.morning.report_date+' 凌晨 00:00 至 07:00'],
+        [morning,end,report.morning.report_date+' 早晨 07:00 至 09:00'],
+      ]);
+    }
     if (facts) {
       const list = followUpList(db, accountId, evening, end, validateFacts(facts));
       report.follow_up = {customers:list.length, support_waiting:0, qualified:0, contact_only:0, unanswered:0};
@@ -234,7 +330,7 @@ export function renderDailyReport(report) {
     '以下为本地记录。缺少采集证据时，无法核实平台总量。留资按已核实的客户资料统计，未必在本班新增。', '',
     '| 时段 | 进线人数 | 开口人数 | 客户消息数 | 有效留资人数 | 确认回复人数 / 开口人数 | 开口后 3 秒回复率 |',
     '| --- | ---: | ---: | ---: | ---: | ---: | ---: |',
-    ...rows, '', ...renderFollowUp(report), evening,
+    ...rows, '', ...renderTimeline(report), ...renderFollowUp(report), evening,
   ].join('\n');
 }
 
@@ -311,5 +407,5 @@ if(import.meta.url===new URL(process.argv[1],'file:').href){
   let health=null;try{health=JSON.parse(fs.readFileSync(path.join(path.dirname(dbPath),'reception-v2-health.json'),'utf8'));}catch{}
   const accountId = argValue(args, '--account', account.accountId);
   if (!/^[0-9a-f]{24}$/.test(accountId)) throw new Error('invalid_account_id');
-  try{const facts=JSON.parse(fs.readFileSync(account.businessFactsPath,'utf8'));const report=buildDailyReport(db,{accountId,date,health,facts});console.log(args.includes('--json')?JSON.stringify(report,null,2):renderDailyReport(report));}finally{db.close();}
+  try{const facts=JSON.parse(fs.readFileSync(account.businessFactsPath,'utf8'));const report=buildDailyReport(db,{accountId,date,health,facts,...(accountId===account.accountId?{accountName:account.accountName,card:account.card}:{})});console.log(args.includes('--json')?JSON.stringify(report,null,2):renderDailyReport(report));}finally{db.close();}
 }
