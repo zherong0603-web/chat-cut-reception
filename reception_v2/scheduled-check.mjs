@@ -6,8 +6,9 @@ import { setTimeout as wait } from 'node:timers/promises';
 import { pathToFileURL } from 'node:url';
 import { CARD_CLICK_ACK_TEXT } from './domain.mjs';
 import { verifyNativeHistory } from './sender.mjs';
-import { DEFAULT_ACCOUNT_ID, loadAccountConfig } from './account-config.mjs';
-import { buildDailyReport, previousShanghaiDate, renderDailyReport } from './daily-report.mjs';
+import { DEFAULT_ACCOUNT_ID, DEFAULT_RUNTIME_DIR, loadAccountConfig } from './account-config.mjs';
+import { reportSlots } from './shift-check.mjs';
+import { buildDailyReport, previousShanghaiDate, renderDailyReport, renderShiftTables, shanghaiDayRange } from './daily-report.mjs';
 
 const route = (effort, reason) => ({ effort, reason });
 const localIso = ms => new Date(ms + 8 * 3600000).toISOString();
@@ -275,8 +276,29 @@ function acknowledgeOpenings(result, accountId) {
   save(result.baseline, JSON.stringify({ accountId, samples: [...retained, ...result.samples] }, null, 2) + '\n');
 }
 
+export function shiftTables(cwd,date) {
+  shanghaiDayRange(date);
+  const inputs=reportSlots().map(([dir,name])=>{
+    try {
+      const file=path.join(cwd,dir,`reception-v2-daily-report-${date}.json`);
+      return [name,read(file)];
+    } catch { return [name,null]; }
+  });
+  return renderShiftTables(inputs,date);
+}
+
 async function main() {
   const [kind, option, evidenceTime] = process.argv.slice(2);
+  if (kind === 'tables') {
+    if (option && option!=='--no-review') throw new Error('invalid_tables_mode');
+    const date=previousShanghaiDate();
+    const result=shiftTables(process.cwd(),date);
+    const file=path.resolve(DEFAULT_RUNTIME_DIR,`reception-v2-daily-report-${date}-customers.md`);
+    const saveReport=!option && result.checks.every(check=>check.ok);
+    if (saveReport) save(file,result.markdown);
+    console.log(JSON.stringify({...result,file:saveReport?file:null}));
+    return;
+  }
   const dryRun = option === '--no-review';
   const account = loadAccountConfig();
   const { runtimeDir, accountId } = account;

@@ -379,3 +379,44 @@ test('a returning customer can have a verified card after midnight without an ea
     for(const kind of ['lead','personal'])assert.doesNotMatch(renderDailyReport(report(kind)),/次日 00:00:01.000/);
   } finally { db.close(); }
 });
+
+test('combined digest includes each person, each account and all three periods even when empty',async()=>{
+  const {renderShiftTables}=await import('../daily-report.mjs');
+  const counts=()=>({inbound:{customers:0},openings:{customers:0,all_window_customers:0},leads:{wecom_added_customers:0}});
+  const makeReport=name=>({account_name:name,report_date:'2026-12-14',private_follow_up:[{conversation_id:'hidden'}],
+    timeline:['晚间','凌晨','早晨'].map((period,i)=>({label:['2026-12-14 晚间 18:00 至 24:00','2026-12-15 凌晨 00:00 至 07:00','2026-12-15 早晨 07:00 至 09:00'][i],rows:[]})),
+    ...counts(),overnight:counts(),morning:counts()});
+  const a=makeReport('甲'),b=makeReport('乙'),c=makeReport('丙');
+  a.timeline[0].rows.push({number:1,entry:'19:00:00.000',first:{at:'19:00:02.234',elapsedMs:2234},
+    card:{at:'19:00:03.100',elapsedMs:3100},opened:'19:00:07.000',wecomObserved:'19:01:00.000'},
+    {number:1,entry:'19:00:00.000',opened:'19:00:15.000',wecomObserved:'19:01:00.000'});
+  a.inbound.customers=1;
+  a.openings={customers:1,all_window_customers:1};
+  a.leads.wecom_added_customers=1;
+  b.openings.all_window_customers=1;
+  b.timeline[0].rows.push({number:1,entry:null,opened:'21:22:20.000',openingCard:{at:'21:22:24.500',elapsedMs:4500}});
+  c.timeline[2].rows.push({number:1,entry:null,opened:null,wecomObserved:'07:30:11.500'});
+  const {markdown,checks}=renderShiftTables([['甲',a],['乙',b],['丙',c]],'2026-12-14');
+  assert.equal(checks.length,9);
+  assert.ok(checks.every(c=>c.ok));
+  assert.equal(checks.reduce((sum,r)=>sum+r.people,0),3);
+  const sections=markdown.split('## ').slice(1);
+  assert.equal(sections.length,3);
+  for(const part of sections){
+    assert.match(part,/进线时间.*首次回复耗时.*发卡耗时.*开口时间.*发现已加企微/);
+    for(const name of ['甲','乙','丙'])assert.ok(part.includes('| '+name+' |'));
+  }
+  assert.equal(sections[0].split('\n').filter(x=>x.startsWith('| 甲 |')).length,1);
+  for(const s of ['19:00:07.000','19:00:15.000','2.234 秒','3.100 秒','距开口 4.500 秒','07:30:11.500'])assert.ok(markdown.includes(s),s);
+  assert.equal(sections[1].split('本地无记录').length-1,3);
+  assert.doesNotMatch(markdown,/hidden/);
+  const bad=renderShiftTables([['甲',b],['乙',null],['丙',{...c,report_date:'2026-12-13'}]],'2026-12-14');
+  assert.ok(bad.checks.every(r=>!r.ok));
+  assert.doesNotMatch(bad.markdown,/21:22:20|07:30:11|本地无记录/);
+  a.inbound.customers=2;
+  const mismatch=renderShiftTables([['甲',a]],'2026-12-14');
+  assert.equal(mismatch.checks[0].ok,false);
+  delete b.overnight.leads;
+  assert.equal(renderShiftTables([['乙',b]],'2026-12-14').checks[1].ok,false);
+  assert.match(mismatch.markdown,/未核齐/);
+});

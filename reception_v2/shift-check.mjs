@@ -12,6 +12,7 @@ const accountNames = new Map([
   ['.runtime-yqn', '运去哪（YQN）海外仓'],
   ['.runtime-yunquna', '运去哪'],
 ]);
+export function reportSlots() { return [...accountNames]; }
 const freshnessMs = 15_000;
 
 function resolveSlot(cwd, dir, index) {

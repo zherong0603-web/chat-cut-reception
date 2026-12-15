@@ -140,8 +140,7 @@ function shiftTimeline(db, accountId, card, windows) {
   return windows.map(([from,to,label])=>{
     const people=new Map();
     function person(uid,at) {
-      if(!people.has(uid)) people.set(uid,{at,entry:null,questions:[],posts:[]});
-      if(!numbers.has(uid)) numbers.set(uid,numbers.size+1);
+      if(!people.has(uid)) people.set(uid,{at,entry:null,entryTimes:[],questions:[],posts:[]});
       return people.get(uid);
     }
     for(const event of events) {
@@ -159,7 +158,7 @@ function shiftTimeline(db, accountId, card, windows) {
         posts.push({kind:r.kind,posted:receipt.platformTimeMs,confirmed:receipt.observedAtMs,submitted:r.submitted_at_ms});
       }
       if(event.type==='NEW_VISITOR'||p.entry!==null) p.posts.push(...posts);
-      if(event.type==='NEW_VISITOR') p.entry??=at;
+      if(event.type==='NEW_VISITOR') { p.entry??=at; p.entryTimes.push(clock(at)); }
       else {
         const first=evidence(event.evidence_json)?.first_native_observation_at_ms;
         p.questions.push({at,entry:p.entry,card:posts.find(r=>r.kind==='card'),
@@ -172,16 +171,17 @@ function shiftTimeline(db, accountId, card, windows) {
       {at:(local(t).slice(0,10)===local(source).slice(0,10)?'':'次日 ')+clock(t),elapsedMs:t-source}:null;
     const rows=[];
     for(const [uid,p] of [...people].sort((a,b)=>a[1].at-b[1].at)) {
+      if(!numbers.has(uid)) numbers.set(uid,numbers.size+1);
       const earliest=kind=>p.entry===null?null:elapsed(p.posts.filter(x=>x.kind===kind&&x.posted>=p.entry)
         .sort((a,b)=>a.posted-b.posted)[0]?.posted,p.entry);
       const addedAt=added.get(uid);
-      const common={number:numbers.get(uid),entry:p.entry===null?null:clock(p.entry),
+      const common={number:numbers.get(uid),entryTimes:p.entryTimes,entry:p.entry===null?null:clock(p.entry),
         first:earliest('text'),card:earliest('card'),
         wecomObserved:addedAt==null||addedAt>=to?null:addedAt<from?'此前已显示':clock(addedAt)};
       const entryOnly=p.entry!==null&&!p.questions.some(q=>q.entry!==null);
       if(!p.questions.length) rows.push({...common,opened:null});
       for(const q of p.questions) rows.push({...common,
-        ...(q.entry===null?{entry:null,first:null,card:null}:{}),
+        ...(q.entry===null?{entry:null,entryTimes:[],first:null,card:null}:{}),
         opened:clock(q.at),openingCard:elapsed(q.card?.posted,q.at),found:elapsed(q.found,q.at),
         submitted:elapsed(q.answer?.submitted??q.submitted,q.at),reply:elapsed(q.answer?.posted,q.at),
         confirmation:elapsed(q.answer?.confirmed,q.at)});
@@ -189,6 +189,65 @@ function shiftTimeline(db, accountId, card, windows) {
     }
     return {label,rows};
   });
+}
+
+// Produce the chat body from the same per-account snapshots as the saved report.
+// Only display the public clock fields. Never merge customer numbers across accounts.
+export function renderShiftTables(accounts, date) {
+  const tomorrow=new Date(shanghaiDayRange(date).endMs+SHANGHAI_OFFSET_MS).toISOString().slice(0,10);
+  const periods=[date+' 晚间 18:00 至 24:00',tomorrow+' 凌晨 00:00 至 07:00',tomorrow+' 早晨 07:00 至 09:00'];
+  const checks=[];
+  const lines=['# 三个账号逐客明细 · 北京时间','',
+    '同一账号同一编号为同一位客户。首次回复和发卡从本段首次进线算。开口后回复从客户发消息算。已加企微仅表示首次查到该状态，实际添加时间未知。',''];
+  const time=x=>typeof x==="string" && /^(?:次日 )?(?:[01]\d|2[0-3]):[0-5]\d:[0-5]\d\.\d{3}$/.test(x)?x:null;
+  const elapsed=x=>Number.isFinite(x?.elapsedMs)&&x.elapsedMs>=0?
+    (x.elapsedMs/1000).toFixed(3)+' 秒'+(x.source==='assistant'?'（平台助手）':''):null;
+  const line=cells=>lines.push('| '+cells.join(' | ')+' |');
+  for(const [index,label] of periods.entries()) {
+    lines.push('## '+label,'','| 账号 | 客户 | 进线时间 | 首次回复耗时 | 企微发卡耗时 | 开口时间 | 开口后回复耗时 | 发现已加企微 |',
+      '|---|---|---|---|---|---|---|---|');
+    for(const [name,report] of accounts) {
+      const section=report?.timeline?.[index];
+      const stats=[report,report?.overnight,report?.morning][index];
+      const valid=report?.report_date===date && report.account_name===name &&
+        section?.label===label && Array.isArray(section.rows) &&
+        section.rows.every(r=>Number.isSafeInteger(r?.number)&&r.number>0);
+      const groups=new Map();
+      for(const r of valid?section.rows:[]) {
+        if(!groups.has(r.number)) groups.set(r.number,[]);
+        groups.get(r.number).push(r);
+      }
+      const people=[...groups.values()];
+      const counted=people.filter(group=>group.some(r=>time(r.entry))).length;
+      const opened=people.filter(group=>group.some(r=>time(r.entry)&&time(r.opened))).length;
+      const allOpened=people.filter(group=>group.some(r=>time(r.opened))).length;
+      const added=people.filter(group=>group.some(r=>time(r.entry)&&r.wecomObserved)).length;
+      const ok=valid && !!stats && stats.data_availability?.status!=='unavailable' &&
+        counted===stats.inbound?.customers && opened===stats.openings?.customers &&
+        allOpened===stats.openings?.all_window_customers &&
+        added===stats.leads?.wecom_added_customers;
+      checks.push({name,label,people:groups.size,entries:counted,opened,allOpened,added,ok});
+      if(!people.length) line([name,ok?'本地无记录':'未核齐','无记录','不适用','不适用','无记录','不适用','无记录']);
+      for(const group of people) {
+        const entry=group.find(r=>time(r.entry));
+        const questions=group.filter(r=>time(r.opened));
+        const observed=group.find(r=>time(r.wecomObserved)||r.wecomObserved==='此前已显示');
+        const openingCard=questions.find(r=>elapsed(r.openingCard))?.openingCard;
+        const clockList=Array.isArray(entry?.entryTimes)?entry.entryTimes.filter(time):[];
+        const card=elapsed(entry?.card)??(openingCard?'距开口 '+elapsed(openingCard):'无确认记录');
+        line([name,String(group[0].number).padStart(2,'0'),
+          clockList.length>1?clockList.join('、'):entry?.entry??'无记录',
+          entry?elapsed(entry.first)??'未核实':'不适用',card,
+          questions.map(r=>r.opened).join('、')||'无记录',
+          questions.map(r=>elapsed(r.reply)??'未核实').join('、')||'不适用',
+          observed?.wecomObserved??'无记录']);
+      }
+      if(!ok&&people.length)line([name,'未核齐','需复核','不适用','不适用','需复核','不适用','需复核']);
+    }
+    lines.push('');
+  }
+  lines.push('本地记录无法证明平台总量。未核实不代表没回。没有进线时间的客户不计入新进线人数。');
+  return {markdown:lines.join('\n')+'\n',checks};
 }
 
 function renderTimeline(report) {
