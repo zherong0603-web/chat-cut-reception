@@ -42,12 +42,12 @@ export function startCommentReader(account, browser, isStopping) {
   return () => clearInterval(timer);
 }
 
-export async function requestScan(runtimeDir, accountId, details = []) {
+export async function requestScan(runtimeDir, accountId, details = [], remove = null) {
   const health = readHealth(runtimeDir);
   if (!health?.running || health.account_id !== accountId ||
       !(Date.now()-Date.parse(health.last_successful_sidebar_read_at)<15000)) throw new Error('unhealthy_reception');
   const file = path.join(runtimeDir,requestName);
-  const req = {accountId, details, key:randomUUID(), at:Date.now()};
+  const req = {accountId, details, remove, key:randomUUID(), at:Date.now()};
   if (fs.existsSync(file) && validRequest(JSON.parse(fs.readFileSync(file)),accountId)) throw new Error('already_requested');
   save(file,req);
   while (Date.now()-req.at < 72000) {
@@ -65,5 +65,12 @@ export async function requestScan(runtimeDir, accountId, details = []) {
 
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
   const [runtimeDir,id,...details] = process.argv.slice(2);
-  console.log(JSON.stringify(await requestScan(runtimeDir,id,details)));
+  if (details[0]==='--remove') {
+    const [,batch,uid,noteId,kind]=details;
+    if(details.length!==5 || !/^[0-9a-f-]{36}$/.test(batch) || !/^[a-f0-9]{24}$/.test(uid) ||
+       !/^[a-f0-9]{24}$/.test(noteId) || !['advertisement','negative'].includes(kind)) throw new Error('invalid_removal');
+    const result=await requestScan(runtimeDir,id,[uid],{batch,noteId,kind});
+    if(result.removed!==true) throw new Error('removal_not_verified');
+    console.log(JSON.stringify(result));
+  } else console.log(JSON.stringify(await requestScan(runtimeDir,id,details)));
 }

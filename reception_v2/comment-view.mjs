@@ -1,4 +1,55 @@
+import fs from 'node:fs';
+import path from 'node:path';
+import {createHash} from 'node:crypto';
 import { acceptsAccountTitle } from './sidebar.mjs';
+
+// Reads have no write capability unless the caller explicitly selected one freshly reviewed item.
+export function matchesRemoval(previous,account,req,item) {
+  if (!req.remove || !['advertisement','negative'].includes(req.remove.kind) ||
+      req.accountId!==account.accountId || previous.accountId!==account.accountId ||
+      previous.accountName!==account.accountName || !account.accountName ||
+      previous.error || !previous.key || previous.key!==req.remove.batch ||
+      req.details?.length!==1 || req.details[0]!==item.uid ||
+      !/^[a-f0-9]{24}$/.test(item.uid) || !/^[a-f0-9]{24}$/.test(item.noteId) ||
+      req.remove.noteId!==item.noteId || !item.title || !item.active ||
+      item.position!=='回复评论(1/1)' || item.body!==item.active ||
+      item.active.split('\n').some(v=>v==='作者'||v===account.accountName)) return false;
+  const age=Date.now()-Date.parse(previous.at);
+  if (!(age>=0 && age<600000)) return false;
+  const matches=previous.details.filter(d=>d.uid===item.uid);
+  return matches.length===1 && ['noteId','active','body','title','position'].every(k=>matches[0][k]===item[k]);
+}
+
+async function removeReviewed(page,modal,thread,account,req,item,check) {
+  const previous=JSON.parse(fs.readFileSync(path.join(account.runtimeDir,'comment-read.json'),'utf8'));
+  if(!matchesRemoval(previous,account,req,item)) throw new Error('target_changed');
+  const exact=async()=>{
+    await check();
+    if(!acceptsAccountTitle(await page.title(),account.accountName) ||
+       !(await modal.locator('.user_name,.name').allInnerTexts()).some(n=>n.trim()===account.accountName) ||
+       (await modal.locator('.title').first().innerText()).trim().split('\n')[0]!==item.title ||
+       await thread.count()!==1 || await thread.innerText()!==item.active ||
+       await modal.locator('.comment-item:visible').count()!==1 ||
+       await modal.locator('.comment-tree-container').first().innerText()!==item.body ||
+       await modal.getByText(/展开.*回复|查看更多回复|查看.*条回复/).count()!==0 ||
+       await thread.locator('video:visible, canvas:visible').count()!==0) throw new Error('thread_changed');
+  };
+  await exact();
+  const posted=item.active.match(/^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}$/gm);
+  if(posted?.length!==1) throw new Error('ambiguous_time');
+  const token=createHash('sha256').update(JSON.stringify([account.accountId,item.noteId,item.uid,posted[0]])).digest('hex');
+  const marker=path.join(account.runtimeDir,'comment-action-'+token);
+  if(fs.existsSync(marker)) throw new Error('already_attempted');
+  await thread.getByText('删除',{exact:true}).click({timeout:2500});
+  await page.getByText('将在全平台删除该评论，确定要删除吗？',{exact:true}).waitFor({timeout:2500});
+  await page.getByRole('heading',{name:'删除评论确认',exact:true}).waitFor({timeout:2500});
+  await exact();
+  fs.writeFileSync(marker,'pending',{mode:0o600,flag:'wx'});
+  await page.getByRole('button',{name:'确定',exact:true}).click({timeout:2500});
+  await page.getByRole('heading',{name:'用户评论已被删除',exact:true}).waitFor({timeout:6500});
+  fs.writeFileSync(marker,'platform_confirmed');
+  return {removed:true,kind:req.remove.kind,token};
+}
 
 const endpoint = 'https://sxt.xiaohongshu.com/im/potentialCustomers';
 export async function readComments(session, account, req) {
@@ -120,6 +171,10 @@ export async function readComments(session, account, req) {
           await Promise.all(pending);
           const matched = [...candidates].filter(([,t])=>t===title);
           const noteId = matched.length===1 ? matched[0][0] : null;
+          if(req.remove) {
+            stage='remove_reviewed';
+            return await removeReviewed(page,modal,thread,account,req,{uid,body,active,title,position,noteId},check);
+          }
           details.push({uid,body,active,title,position,noteId,proof:proof.toString('base64')});
           if (index===Number(idx[2])) break;
           await modal.getByText('下一条评论',{exact:true}).click();

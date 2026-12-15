@@ -31,3 +31,18 @@ test('on navigation failure only the new tab closes and the inbox stays usable',
   assert.equal(opened,false);
   assert.equal(page.isClosed(),false);
 });
+
+import {matchesRemoval} from '../comment-view.mjs';
+
+test('remove only one fresh exact reply from the verified account',()=>{
+  const a={accountId:'account',accountName:'own'};
+  const item={uid:'b'.repeat(24),noteId:'c'.repeat(24),title:'post',position:'回复评论(1/1)',body:'other\ntext\n删除',active:'other\ntext\n删除'};
+  const old={...a,key:randomUUID(),at:new Date().toISOString(),details:[item]};
+  const req={accountId:a.accountId,details:[item.uid],remove:{batch:old.key,noteId:item.noteId,kind:'advertisement'}};
+  assert.ok(matchesRemoval(old,a,req,item));
+  for(const change of [{body:'parent or child'}, {noteId:null}, {uid:'x'}, {active:'edited'}, {title:'other'}, {position:'回复评论(1/2)'}])
+    assert.ok(!matchesRemoval(old,a,req,{...item,...change}));
+  for(const patch of [{accountId:'other'},{accountName:'wrong'},{at:'2001-01-01'}, {details:[item,item]}, {key:randomUUID()}])
+    assert.ok(!matchesRemoval({...old,...patch},a,req,item));
+  assert.ok(!matchesRemoval(old,a,{...req,remove:null},item));
+});
