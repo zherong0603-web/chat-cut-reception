@@ -186,7 +186,7 @@ func receptionHealthAlert(_ status: [String: Any], runtimeName: String? = nil, n
         // The old worker's intentional stop may still be on disk before the first read.
         if status["send_state"] as? String == "stopped", let launch = notifierLaunch,
            let recorded = date("recorded_at_utc"), recorded < launch,
-           now.timeIntervalSince(launch) < 10 { return nil }
+           now.timeIntervalSince(launch) < 30 { return nil }
         issue = ("worker_stopped", "紧急：小红书自动接待已停止", "后台服务当前未运行，请查看接待自检。")
     } else if date("last_tick_at_utc").map({ now.timeIntervalSince($0) > 90 }) ?? true {
         issue = ("heartbeat_stalled", "紧急：小红书接待状态未更新", "超过 90 秒没收到新状态，暂时无法确认能否回复。")

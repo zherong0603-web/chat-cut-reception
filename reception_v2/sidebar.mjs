@@ -1,3 +1,5 @@
+import { guardInboxStep } from './inbox-guard.mjs';
+
 const uidPattern = /^[a-f0-9]{24}$/;
 const actionablePattern = /超时未回复|未回复|待回复/;
 
@@ -29,8 +31,15 @@ export function validateSidebarSnapshot(snapshot, expected) {
 
 export async function readSidebar(page, expected, {fullScan=false}={}) {
   if (!page || typeof page.evaluate !== 'function') throw new TypeError('existing_page_required');
+  // One budget through tab selection and hydration, even if many calls
+  // slowly resolve. Once scrolling starts, allow long lists to make progress.
+  let deadline = performance.now() + 18_000;
+  const step = run => guardInboxStep(run, Math.min(12_000, deadline - performance.now()), 'sidebar_read_timeout');
+  const evaluate = (...args) => step(() => page.evaluate(...args));
+  const wait = ms => step(() => typeof page.waitForTimeout === 'function'
+    ? page.waitForTimeout(ms) : new Promise(resolve => setTimeout(resolve, ms)));
   if(!fullScan){
-    const moved = await page.evaluate(() => {
+    const moved = await evaluate(() => {
       const rendered=el=>el?.checkVisibility?el.checkVisibility({checkOpacity:true,checkVisibilityCSS:true}):Boolean(el?.getClientRects?.().length);
       const scroller=Array.from(document.querySelectorAll('.vue-recycle-scroller.scroller')).filter(rendered)
         .filter(el=>el.scrollHeight>el.clientHeight).sort((a,b)=>(b.scrollHeight-b.clientHeight)-(a.scrollHeight-a.clientHeight))[0];
@@ -39,11 +48,10 @@ export async function readSidebar(page, expected, {fullScan=false}={}) {
       return true;
     });
     if (moved) {
-      if(typeof page.waitForTimeout==='function')await page.waitForTimeout(40);
-      else await new Promise(resolve=>setTimeout(resolve,40));
+      await wait(40);
     }
   }
-  const snapshot = await page.evaluate(() => {
+  const snapshot = await evaluate(() => {
     const rendered = el => el?.checkVisibility ? el.checkVisibility({ checkOpacity: true, checkVisibilityCSS: true }) : Boolean(el?.getClientRects?.().length);
     const text = el => String(el?.innerText || '').trim();
     const tabs = Array.from(document.querySelectorAll('.contact-tab-wrap .d-tabs-header')).filter(rendered);
@@ -60,7 +68,7 @@ export async function readSidebar(page, expected, {fullScan=false}={}) {
   });
   let currentSnapshot=snapshot;
   if (snapshot.activeTab === '当前会话') {
-    await page.evaluate(() => {
+    await evaluate(() => {
       const rendered = el => el?.checkVisibility ? el.checkVisibility({ checkOpacity: true, checkVisibilityCSS: true }) : Boolean(el?.getClientRects?.().length);
       const all = Array.from(document.querySelectorAll('.contact-tab-wrap .d-tabs-header')).filter(rendered).find(el => String(el.innerText || '').trim() === '全部会话');
       if (!all) throw new Error('native_all_conversations_tab_required');
@@ -68,7 +76,7 @@ export async function readSidebar(page, expected, {fullScan=false}={}) {
     });
     let refreshed = null;
     for(let attempt=0;attempt<40;attempt++){
-      refreshed = await page.evaluate(() => {
+      refreshed = await evaluate(() => {
         const rendered = el => el?.checkVisibility ? el.checkVisibility({ checkOpacity: true, checkVisibilityCSS: true }) : Boolean(el?.getClientRects?.().length);
         const text = el => String(el?.innerText || '').trim();
         const tabs = Array.from(document.querySelectorAll('.contact-tab-wrap .d-tabs-header')).filter(rendered);
@@ -80,26 +88,26 @@ export async function readSidebar(page, expected, {fullScan=false}={}) {
             statusTags: [...new Set(Array.from(row.querySelectorAll('.item-bottom .d-tag')).filter(rendered).map(text).filter(value => /^(?:\[(?:超时未回复|未回复|待回复)\]|留资客|留客资|接待中)$/.test(value)))] })) };
       });
       if(refreshed.activeTab==='全部会话'&&refreshed.rows.length>0)break;
-      if(typeof page.waitForTimeout==='function')await page.waitForTimeout(100);
-      else await new Promise(resolve=>setTimeout(resolve,100));
+      await wait(100);
     }
     currentSnapshot=refreshed;
     if(!fullScan)return validateSidebarSnapshot(refreshed, expected);
   }
   if(fullScan){
-    const bounds=await page.evaluate(()=>{const rendered=el=>el?.checkVisibility?el.checkVisibility({checkOpacity:true,checkVisibilityCSS:true}):Boolean(el?.getClientRects?.().length);
+    deadline = Infinity;
+    const bounds=await evaluate(()=>{const rendered=el=>el?.checkVisibility?el.checkVisibility({checkOpacity:true,checkVisibilityCSS:true}):Boolean(el?.getClientRects?.().length);
       const scroller=Array.from(document.querySelectorAll('.vue-recycle-scroller.scroller')).filter(rendered).filter(el=>el.scrollHeight>el.clientHeight)
         .sort((a,b)=>(b.scrollHeight-b.clientHeight)-(a.scrollHeight-a.clientHeight))[0];
       return scroller?{scrollHeight:scroller.scrollHeight,clientHeight:scroller.clientHeight}:null;});
     if(bounds&&bounds.scrollHeight>bounds.clientHeight){
       const rowsByKey=new Map();let base=null;
       for(let top=0;top<=bounds.scrollHeight-bounds.clientHeight;top+=Math.max(100,Math.floor(bounds.clientHeight*0.7))){
-        await page.evaluate(value=>{const rendered=el=>el?.checkVisibility?el.checkVisibility({checkOpacity:true,checkVisibilityCSS:true}):Boolean(el?.getClientRects?.().length);
+        await evaluate(value=>{const rendered=el=>el?.checkVisibility?el.checkVisibility({checkOpacity:true,checkVisibilityCSS:true}):Boolean(el?.getClientRects?.().length);
           const scroller=Array.from(document.querySelectorAll('.vue-recycle-scroller.scroller')).filter(rendered).filter(el=>el.scrollHeight>el.clientHeight)
             .sort((a,b)=>(b.scrollHeight-b.clientHeight)-(a.scrollHeight-a.clientHeight))[0];
           if(scroller)scroller.scrollTop=value;},top);
-        if(typeof page.waitForTimeout==='function')await page.waitForTimeout(80);else await new Promise(resolve=>setTimeout(resolve,80));
-        const part=await page.evaluate(()=>{
+        await wait(80);
+        const part=await evaluate(()=>{
           const rendered=el=>el?.checkVisibility?el.checkVisibility({checkOpacity:true,checkVisibilityCSS:true}):Boolean(el?.getClientRects?.().length);
           const text=el=>String(el?.innerText||'').trim();
           const tabs=Array.from(document.querySelectorAll('.contact-tab-wrap .d-tabs-header')).filter(rendered);
@@ -111,11 +119,11 @@ export async function readSidebar(page, expected, {fullScan=false}={}) {
         });
         base ??= part;for(const row of part.rows)if(!rowsByKey.has(row.key))rowsByKey.set(row.key,row);
       }
-      await page.evaluate(()=>{const rendered=el=>el?.checkVisibility?el.checkVisibility({checkOpacity:true,checkVisibilityCSS:true}):Boolean(el?.getClientRects?.().length);
+      await evaluate(()=>{const rendered=el=>el?.checkVisibility?el.checkVisibility({checkOpacity:true,checkVisibilityCSS:true}):Boolean(el?.getClientRects?.().length);
         const scroller=Array.from(document.querySelectorAll('.vue-recycle-scroller.scroller')).filter(rendered).filter(el=>el.scrollHeight>el.clientHeight)
           .sort((a,b)=>(b.scrollHeight-b.clientHeight)-(a.scrollHeight-a.clientHeight))[0];
         if(scroller)scroller.scrollTop=0;});
-      if(typeof page.waitForTimeout==='function')await page.waitForTimeout(80);else await new Promise(resolve=>setTimeout(resolve,80));
+      await wait(80);
       return validateSidebarSnapshot({...base,activeTab:'全部会话',rows:[...rowsByKey.values()]},expected);
     }
   }

@@ -210,7 +210,7 @@ test('persistent denied health renames request one supervised recovery, never an
     return rename(src,dst);
   });
   const daemon=createRuntime({runtimeDir:dir,accountId:'a',armed:true,initialRelease:()=>{},deps:{
-    launchBrowser:async()=>({}),closeBrowser:async()=>{},onHealthStorageFault:()=>{requests++;},
+    launchBrowser:async()=>({}),closeBrowser:async()=>{},onSupervisedRecovery:()=>{requests++;},
     orchestrator:{sweepVisibleOverdue:async()=>({successfulRead:true}),pollOnce:async()=>{reads++;return {successfulRead:true};}},
   }});
   try{
@@ -243,7 +243,7 @@ test('denied startup never loops through supervised restarts before a successful
     return rename(from,to);
   });
   const daemon=createRuntime({runtimeDir:dir,accountId:'a',armed:true,initialRelease:()=>order.push('release'),deps:{
-    launchBrowser:async()=>({}),closeBrowser:async()=>order.push('close'),onHealthStorageFault:()=>order.push('handoff'),
+    launchBrowser:async()=>({}),closeBrowser:async()=>order.push('close'),onSupervisedRecovery:()=>order.push('handoff'),
     orchestrator:{sweepVisibleOverdue:async()=>({successfulRead:true}),pollOnce:async()=>({successfulRead:true}),
       drainReceipts:async()=>order.push('drain')},
   }});
@@ -258,4 +258,119 @@ test('denied startup never loops through supervised restarts before a successful
     await daemon.stop();
     assert.deepEqual(order,['handoff','drain','close','release']);
   }finally{fs.rmSync(dir,{recursive:true,force:true});}
+});
+
+test('a frozen inbox read hands off once, drains receipts, and never continues the abandoned poll',async t=>{
+  const {readSidebar}=await import('../sidebar.mjs');
+  t.mock.timers.enable({apis:['setTimeout','setInterval']});
+  const dir=root(), events=[], delayed=Promise.withResolvers();
+  let shutdown, polls=0, calls=0;
+  const page={evaluate:()=>{calls++;return delayed.promise;}};
+  const daemon=createRuntime({runtimeDir:dir,accountId:'a',armed:true,initialRelease:()=>events.push('unlock'),deps:{
+    launchBrowser:async()=>({}),closeBrowser:async()=>events.push('close'),
+    onSupervisedRecovery:reason=>{events.push(reason);shutdown=daemon.stop();},
+    orchestrator:{
+      sweepVisibleOverdue:async()=>({successfulRead:true}),
+      pollOnce:async()=>{polls++;await readSidebar(page,{name:'test'});events.push('send');},
+      drainReceipts:async()=>events.push('drain')
+    }
+  }});
+  try{
+    await daemon.start();
+    const before=readHealth(dir);
+    const tick=daemon.tick();
+    await new Promise(resolve=>setImmediate(resolve));
+    t.mock.timers.tick(11999);
+    assert.equal(daemon.tick(),tick);
+    assert.deepEqual(events,[]);
+    t.mock.timers.tick(1);
+    await new Promise(resolve=>setImmediate(resolve));
+    assert.deepEqual(events,['sidebar_read_timeout','drain','close','unlock']);
+    await assert.rejects(tick,/sidebar_read_timeout/);
+    await shutdown;
+    await assert.rejects(daemon.tick(),/recovery_pending/);
+    delayed.resolve(false);
+    await new Promise(resolve=>setImmediate(resolve));
+    assert.equal(calls,1);
+    assert.equal(polls,1);
+    assert.equal(events.includes('send'),false);
+    assert.deepEqual(readHealth(dir),before);
+  }finally{
+    delayed.resolve(false);
+    if(!shutdown)await daemon.stop();
+    fs.rmSync(dir,{recursive:true,force:true});
+  }
+});
+
+for (const [phase, limit, reason] of [
+  ['close', 8000, 'browser_close_timeout'],
+  ['refused', 0, 'browser_close_failed'],
+  ['navigation', 45000, 'inbox_navigation_timeout'],
+  ['reopen', 60000, 'browser_open_timeout']
+]) test('supervised inbox recovery cannot block or overlap on '+phase,async t=>{
+  t.mock.timers.enable({apis:['setTimeout','setInterval']});
+  const dir=root(), delayed=Promise.withResolvers(), requests=[];
+  let launches=0, polls=0;
+  const daemon=createRuntime({runtimeDir:dir,accountId:'a',armed:true,initialRelease:()=>{},deps:{
+    launchBrowser:async()=>++launches===1 ? {} : delayed.promise,
+    closeBrowserTransport:async()=>{
+      if(phase==='refused')throw new Error('sensitive error');
+      if(phase==='close')await delayed.promise;
+    },
+    recoverBrowserNavigation:()=>delayed.promise,
+    closeBrowser:async()=>{},onSupervisedRecovery:r=>requests.push(r),
+    orchestrator:{sweepVisibleOverdue:async()=>({successfulRead:true}),pollOnce:async()=>{
+      polls++;
+      throw new Error(phase==='navigation'?'unexpected_sidebar_route':'Target crashed');
+    }}
+  }});
+  try{
+    await daemon.start();
+    const before=readHealth(dir);
+    const tick=daemon.tick().catch(error=>error.message);
+    await new Promise(resolve=>setImmediate(resolve));
+    t.mock.timers.tick(limit);
+    await new Promise(resolve=>setImmediate(resolve));
+    assert.deepEqual(requests,[reason]);
+    assert.equal(await tick,reason);
+    assert.equal(launches,phase==='reopen'?2:1);
+    delayed.resolve({});
+    await new Promise(resolve=>setImmediate(resolve));
+    assert.equal(polls,1);
+    assert.deepEqual(readHealth(dir),before);
+  }finally{
+    delayed.resolve({});
+    await daemon.stop();
+    fs.rmSync(dir,{recursive:true,force:true});
+  }
+});
+
+test('neither auth_required nor a slow receipt is a stuck inbox operation',async t=>{
+  t.mock.timers.enable({apis:['setTimeout','setInterval']});
+  const dir=root(), receipt=Promise.withResolvers(), requests=[];
+  let polls=0;
+  const daemon=createRuntime({runtimeDir:dir,accountId:'a',armed:true,initialRelease:()=>{},deps:{
+    launchBrowser:async()=>({}),closeBrowser:async()=>{},onSupervisedRecovery:r=>requests.push(r),
+    orchestrator:{sweepVisibleOverdue:async()=>({successfulRead:true}),pollOnce:async()=>{
+      if(++polls===1)throw new Error('auth_required');
+      return receipt.promise;
+    }}
+  }});
+  try{
+    await daemon.start();
+    assert.equal((await daemon.tick()).error,'auth_required');
+    const pending=daemon.tick();
+    await new Promise(resolve=>setImmediate(resolve));
+    t.mock.timers.tick(95000);
+    await new Promise(resolve=>setImmediate(resolve));
+    assert.deepEqual(requests,[]);
+    assert.equal(readHealth(dir).error,'auth_required');
+    assert.equal(polls,2);
+    receipt.resolve({successfulRead:true});
+    assert.equal((await pending).error,null);
+  }finally{
+    receipt.resolve({});
+    await daemon.stop();
+    fs.rmSync(dir,{recursive:true,force:true});
+  }
 });

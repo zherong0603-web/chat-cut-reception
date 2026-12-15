@@ -50,7 +50,8 @@ struct NotifierHealthTest {
         status["recorded_at_utc"] = stale
         let launch = now.addingTimeInterval(-1)
         precondition(receptionHealthAlert(status, now: now, notifierLaunch: launch) == nil)
-        precondition(receptionHealthAlert(status, now: now.addingTimeInterval(11), notifierLaunch: launch)?.kind == "worker_stopped")
+        precondition(receptionHealthAlert(status, now: now.addingTimeInterval(16), notifierLaunch: launch) == nil)
+        precondition(receptionHealthAlert(status, now: now.addingTimeInterval(29), notifierLaunch: launch)?.kind == "worker_stopped")
         status["recorded_at_utc"] = fresh
         precondition(receptionHealthAlert(status, now: now, notifierLaunch: launch)?.kind == "worker_stopped")
         status["error"] = "auth_required"

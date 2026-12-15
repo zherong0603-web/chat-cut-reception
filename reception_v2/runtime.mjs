@@ -1,4 +1,5 @@
 import crypto from 'node:crypto';
+import { guardInboxStep, InboxRecoveryRequired } from './inbox-guard.mjs';
 import fs from 'node:fs';
 import path from 'node:path';
 import { spawnSync } from 'node:child_process';
@@ -76,7 +77,7 @@ export function createRuntime({runtimeDir,accountId,armed=false,pilotOne=false,d
       ['EPERM', 'EACCES'].includes(error.code);
   }
   function managed() {
-    return armed && !pilotOne && typeof deps.onHealthStorageFault === 'function' && !deps.isStopping?.();
+    return armed && !pilotOne && typeof deps.onSupervisedRecovery === 'function' && !deps.isStopping?.();
   }
   function writeHealth({successfulRead=false,candidates=null,activeUid=null,sendState='idle',error=null,replyWindow=null}={}){
     const previous=readHealth(runtimeDir);const now=new Date().toISOString();
@@ -106,18 +107,45 @@ export function createRuntime({runtimeDir,accountId,armed=false,pilotOne=false,d
     return record;
   }
   async function poll(){return armed&&deps.orchestrator?deps.orchestrator.pollOnce():deps.readSidebar();}
-  async function ensureBrowser(){if(!browser)browser=await deps.launchBrowser();return browser;}
-  async function recoverBrowser(){try{await deps.closeBrowserTransport?.();}catch{}browser=null;return ensureBrowser();}
+  function connectionStep(run, ms, reason) {
+    return managed() ? guardInboxStep(run, ms, reason) : run();
+  }
+  async function ensureBrowser() {
+    if (!browser) browser = await connectionStep(() => deps.launchBrowser(), 60_000, 'browser_open_timeout');
+    return browser;
+  }
+  async function recoverBrowser() {
+    try {
+      await connectionStep(() => deps.closeBrowserTransport?.(), 8000, 'browser_close_timeout');
+    } catch (error) {
+      if (error instanceof InboxRecoveryRequired) throw error;
+      throw new InboxRecoveryRequired('browser_close_failed');
+    }
+    browser = null;
+    return ensureBrowser();
+  }
   async function runTick(){
     if(!release)throw new Error('runtime_not_running');
     try{
-      if(browser?.isTransportHealthy?.()===false)await recoverBrowser();else await ensureBrowser();let result;
-      try{result=await poll();}
-      catch(error){if(isNavigationRecoveryError(error)&&typeof deps.recoverBrowserNavigation==='function'){await deps.recoverBrowserNavigation();result=await poll();}else if(isFatalBrowserError(error)){await recoverBrowser();result=await poll();}else throw error;}
+      if (browser?.isTransportHealthy?.() === false) await recoverBrowser();
+      else await ensureBrowser();
+      let result;
+      try {
+        result = await poll();
+      } catch (error) {
+        if (isNavigationRecoveryError(error) && typeof deps.recoverBrowserNavigation === 'function') {
+          await connectionStep(() => deps.recoverBrowserNavigation(), 45_000, 'inbox_navigation_timeout');
+        } else if (isFatalBrowserError(error)) {
+          await recoverBrowser();
+        } else {
+          throw error;
+        }
+        result = await poll();
+      }
       if(armed&&deps.orchestrator){lastError=result?.failed?.length?result.failed[0].error:null;const health=writeHealth({successfulRead:result?.successfulRead===true,candidates:result?.processed??null,activeUid:result?.result?.uid||null,sendState:result?.reply_window?.allowed===false?'outside_hours':result?.failed?.length?'row_failed':'idle',error:lastError,replyWindow:result?.reply_window||null});await deps.afterTick?.();return health;}
       lastError=null;return writeHealth({successfulRead:true,candidates:result.rows?.length??0,sendState:'read_only',replyWindow:result?.reply_window||null});
     }catch(error){
-      if (error === publicationFailure) throw error;
+      if (error === publicationFailure || (error instanceof InboxRecoveryRequired && managed())) throw error;
       lastError=error.message;return writeHealth({sendState:isFatalBrowserError(error)?'browser_recovery_failed':'idle',error:error.message});}
   }
   function tick() {
@@ -129,14 +157,15 @@ export function createRuntime({runtimeDir,accountId,armed=false,pilotOne=false,d
       return currentTick;
     }
     currentTick = runTick().catch(error => {
-      // Only one failed publication per poll counts. A new worker must have
-      // published at least once before it can hand off to its supervisor.
+      // Never replay a timed-out poll. Let the supervisor replace only this
+      // account after stop() drains outstanding receipts and retires the page.
       deniedTicks = deniedRename(error) ? deniedTicks + 1 : 0;
-      if (deniedTicks >= 4 && hasPublished && managed()) {
+      const stalled = error instanceof InboxRecoveryRequired;
+      if ((stalled || (deniedTicks >= 4 && hasPublished)) && managed()) {
         recoveryPending = true;
         clearInterval(timer);
         timer = null;
-        deps.onHealthStorageFault();
+        deps.onSupervisedRecovery(stalled ? error.message : 'health_write_denied');
       }
       throw error;
     }).finally(() => { currentTick = null; });
@@ -146,7 +175,7 @@ export function createRuntime({runtimeDir,accountId,armed=false,pilotOne=false,d
     if(browser)return status();
     if(!release)release=acquireRuntimeLock(runtimeDir);startedAt=new Date().toISOString();
     try{
-      browser=await deps.launchBrowser();if(!armed){try{const sidebar=await deps.readSidebar();writeHealth({successfulRead:true,candidates:sidebar.rows?.length??0,sendState:'read_only'});}catch(error){lastError=error.message;writeHealth({error:error.message,sendState:'read_only'});}}else if(deps.orchestrator){lastSweep=await deps.orchestrator.sweepVisibleOverdue(pilotOne?{maxRows:1,contactScan:false,processToday:true}:{processToday:true});
+      await ensureBrowser();if(!armed){try{const sidebar=await deps.readSidebar();writeHealth({successfulRead:true,candidates:sidebar.rows?.length??0,sendState:'read_only'});}catch(error){lastError=error.message;writeHealth({error:error.message,sendState:'read_only'});}}else if(deps.orchestrator){lastSweep=await deps.orchestrator.sweepVisibleOverdue(pilotOne?{maxRows:1,contactScan:false,processToday:true}:{processToday:true});
         try { writeHealth({successfulRead:lastSweep?.successfulRead===true,candidates:lastSweep?.processed??0,activeUid:lastSweep?.results?.[0]?.uid||null,sendState:lastSweep?.reply_window?.allowed===false?'outside_hours':'armed',error:lastSweep?.failed?.[0]?.error||null,replyWindow:lastSweep?.reply_window||null}); }
         catch (error) {
           // Permanent denial on startup must not cause a restart loop.

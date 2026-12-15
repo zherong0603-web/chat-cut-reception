@@ -90,7 +90,15 @@ if(command==='login'){
       browser=await openBrowser({profileDir,headless:true,accountId:ACCOUNT_ID,accountName:ACCOUNT_NAME,card:account.card,replySchedule});
       personalBrowser=account.personalCard ? browser.withCard(account.personalCard) : null;
       return browser;},
-    closeBrowser:async()=>{await closeBrowserTransport();store.close();},closeBrowserTransport,recoverBrowserNavigation:async()=>browser?.recoverNavigation?.(),
+    closeBrowser:async()=>{
+      // Only reached after receipt verification drains. If the same frozen
+      // browser cannot close, exit the owner and let launchd reclaim its job.
+      const watchdog = supervised && armed && !pilotOne ? setTimeout(() => {
+        console.error('reception_browser_close_timeout');
+        process.exit(1);
+      }, 8000) : null;
+      try { await closeBrowserTransport(); } finally { clearTimeout(watchdog); store.close(); }
+    },closeBrowserTransport,recoverBrowserNavigation:async()=>browser?.recoverNavigation?.(),
     readSidebar:async options=>readSidebar(browser.page,{id:ACCOUNT_ID,name:ACCOUNT_NAME},options),isStopping:()=>lifecycle.stopping,orchestrator:null};
   let notifierPid=null;
   if(armed){
@@ -129,7 +137,10 @@ if(command==='login'){
     process.exit(recover ? 1 : 0);
   }
   const daemon=createRuntime({runtimeDir:runtime,accountId:ACCOUNT_ID,armed,pilotOne,
-    deps:{...deps,replySchedule,onHealthStorageFault:supervised ? () => {void shutdown(true);} : undefined},
+    deps:{...deps,replySchedule,onSupervisedRecovery:supervised ? reason => {
+      console.error(JSON.stringify({event:'reception_supervised_recovery',reason,at:new Date().toISOString()}));
+      void shutdown(true);
+    } : undefined},
     initialRelease:lockRelease});
   process.on('SIGTERM',()=>void shutdown());
   process.on('SIGINT',()=>void shutdown());

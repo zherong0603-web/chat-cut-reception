@@ -62,3 +62,32 @@ test('already at the newest row does not need a 40ms render delay',async()=>{
     assert.equal(wait,top?40:0);
   }
 });
+
+test('a full scan also bounds a frozen page operation and discards late results',async t=>{
+  t.mock.timers.enable({apis:['setTimeout']});
+  const delayed=Promise.withResolvers();
+  let calls=0;
+  const result=readSidebar({evaluate:()=>{calls++;return delayed.promise;}},expected,{fullScan:true});
+  let failure;
+  result.catch(error=>{failure=error;});
+  t.mock.timers.tick(12000);
+  await new Promise(resolve=>setImmediate(resolve));
+  delayed.resolve(valid);
+  await result.catch(()=>{});
+  assert.equal(failure?.message,'sidebar_read_timeout');
+  assert.equal(calls,1);
+});
+
+test('slow operations cannot reset the deadline while switching to all conversations',async t=>{
+  let elapsed=0, calls=0;
+  t.mock.method(performance,'now',()=>elapsed);
+  const page={
+    evaluate:async()=>{
+      calls++;elapsed+=5200;
+      return { ...valid, activeTab:'当前会话',rows:[] };
+    },
+    waitForTimeout:async()=>{}
+  };
+  await assert.rejects(readSidebar(page,expected,{fullScan:true}),/sidebar_read_timeout/);
+  assert(calls<=4);
+});
