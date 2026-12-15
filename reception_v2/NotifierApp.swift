@@ -32,8 +32,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var timer: Timer?
     private let notifierLaunch = Date()
     private var healthPanel: CardPanel?
-    private var shownIncident: String?
-    private var dismissedIncident: String?
+    private lazy var healthGate = ReceptionHealthGate(file: dismissalURL)
     private var dismissalURL: URL { runtime.appendingPathComponent("reception-v2-health-alert-dismissed.json") }
     var currentId: String?
     private var currentRevision: Data?
@@ -44,7 +43,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     func applicationDidFinishLaunching(_ notification: Notification) {
         dismissedIds = loadDismissedNotices(from: runtime.appendingPathComponent("reception-v2-dismissed-notices.json"))
         pendingAcknowledgements = loadPendingAcknowledgements(from: ackRequestURL)
-        dismissedIncident = loadDismissedNotices(from: dismissalURL).first
         NSApp.setActivationPolicy(.accessory)
         if let output = ProcessInfo.processInfo.environment["RECEPTION_POPUP_PREVIEW"] {
             guard let card = cards().first(where: {
@@ -100,19 +98,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         let url = runtime.appendingPathComponent("reception-v2-health.json")
         guard let data = try? Data(contentsOf: url),
               let status = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { return }
-        guard let alert = receptionHealthAlert(status, runtimeName: runtime.lastPathComponent, notifierLaunch: notifierLaunch) else {
-            healthPanel?.orderOut(nil)
-            healthPanel = nil
-            shownIncident = nil
+        guard let alert = healthGate.next(status, runtimeName: runtime.lastPathComponent, notifierLaunch: notifierLaunch) else {
+            if healthGate.shouldClose {
+                healthPanel?.orderOut(nil)
+                healthPanel = nil
+            }
             return
         }
-        guard alert.incidentID != shownIncident, alert.incidentID != dismissedIncident else { return }
         healthPanel?.orderOut(nil)
-        shownIncident = alert.incidentID
         healthPanel = makeHealthPanel(alert)
         healthPanel?.orderFrontRegardless()
-        NSSound(named: NSSound.Name("Glass"))?.play()
         if healthPanel?.isVisible == true {
+            healthGate.presented(alert)
+            NSSound(named: NSSound.Name("Glass"))?.play()
             let event = "reception_health_alert_visible " + alert.kind + "\n"
             FileHandle.standardError.write(Data(event.utf8))
         }
@@ -153,10 +151,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     @objc private func dismissHealthAlert(_ sender: NSButton) {
-        if let incident = shownIncident {
-            dismissedIncident = incident
-            try? saveDismissedNotices([incident], to: dismissalURL)
-        }
         healthPanel?.orderOut(nil)
         healthPanel = nil
     }

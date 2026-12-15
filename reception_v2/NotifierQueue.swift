@@ -151,9 +151,10 @@ struct ReceptionHealthAlert {
     let lastRead: Date?
 
     var incidentID: String {
-        let reason = kind == "heartbeat_stalled" ? "sidebar_stalled" : kind
-        return reason + ":" + (lastRead.map { String($0.timeIntervalSince1970) } ?? "none")
+        (kind == "auth_required" ? "login:" : "service:") + readKey
     }
+
+    var readKey: String { lastRead.map { String($0.timeIntervalSince1970) } ?? "none" }
 }
 
 private func healthAccount(_ runtimeName: String?) -> (name: String, launcher: String?) {
@@ -165,18 +166,19 @@ private func healthAccount(_ runtimeName: String?) -> (name: String, launcher: S
     }
 }
 
+private func healthDate(_ raw: Any?) -> Date? {
+    guard let value = raw as? String else { return nil }
+    let clock = ISO8601DateFormatter()
+    clock.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+    if let parsed = clock.date(from: value) { return parsed }
+    clock.formatOptions = [.withInternetDateTime]
+    return clock.date(from: value)
+}
+
 func receptionHealthAlert(_ status: [String: Any], runtimeName: String? = nil, now: Date = Date(), notifierLaunch: Date? = nil) -> ReceptionHealthAlert? {
     guard status["armed"] as? Bool == true else { return nil }
     let account = healthAccount(runtimeName)
-    let clock = ISO8601DateFormatter()
-    func date(_ key: String) -> Date? {
-        guard let value = status[key] as? String else { return nil }
-        clock.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
-        if let parsed = clock.date(from: value) { return parsed }
-        clock.formatOptions = [.withInternetDateTime]
-        return clock.date(from: value)
-    }
-    let lastRead = date("last_successful_sidebar_read_at")
+    let lastRead = healthDate(status["last_successful_sidebar_read_at"])
     let issue: (String, String, String)
     if status["error"] as? String == "auth_required" {
         let action = account.launcher.map { "请双击项目目录里的“" + $0 + "”，用上方账号扫码登录。" }
@@ -185,15 +187,109 @@ func receptionHealthAlert(_ status: [String: Any], runtimeName: String? = nil, n
     } else if status["running"] as? Bool == false {
         // The old worker's intentional stop may still be on disk before the first read.
         if status["send_state"] as? String == "stopped", let launch = notifierLaunch,
-           let recorded = date("recorded_at_utc"), recorded < launch,
+           let recorded = healthDate(status["recorded_at_utc"]), recorded < launch,
            now.timeIntervalSince(launch) < 30 { return nil }
-        issue = ("worker_stopped", "紧急：小红书自动接待已停止", "后台服务当前未运行，请查看接待自检。")
-    } else if date("last_tick_at_utc").map({ now.timeIntervalSince($0) > 90 }) ?? true {
-        issue = ("heartbeat_stalled", "紧急：小红书接待状态未更新", "超过 90 秒没收到新状态，暂时无法确认能否回复。")
+        issue = ("worker_stopped", "紧急：小红书自动接待已停止", "自动回复已暂停，可能漏回客户。")
+    } else if healthDate(status["last_tick_at_utc"]).map({ now.timeIntervalSince($0) > 90 }) ?? true {
+        issue = ("heartbeat_stalled", "小红书私信读取异常", "已超过 90 秒无法确认接待是否正常。")
     } else if lastRead.map({ now.timeIntervalSince($0) > 90 }) ?? true {
         // A new worker may need time to finish its initial read.
-        if lastRead == nil, let started = date("started_at_utc"), now.timeIntervalSince(started) <= 90 { return nil }
+        if lastRead == nil, let started = healthDate(status["started_at_utc"]), now.timeIntervalSince(started) <= 90 { return nil }
         issue = ("sidebar_stalled", "紧急：小红书消息读取中断", "超过 90 秒没能读取私信，可能漏回客户。")
     } else { return nil }
     return ReceptionHealthAlert(accountName: account.name, kind: issue.0, title: issue.1, action: issue.2, lastRead: lastRead)
+}
+
+// One file per account. Only a visible notification consumes an incident.
+// A login problem always takes priority over a service interruption.
+struct ReceptionHealthGate {
+    private let file: URL
+    private var sent: Set<String>
+    private var first: (account: String, start: String, tick: Date, read: Date, at: Date)?
+    private var stoppedSince: Date?
+    private var retrySaveAt: Date?
+    private(set) var shouldClose = false
+
+    init(file: URL) {
+        self.file = file
+        self.sent = loadDismissedNotices(from: file)
+    }
+
+    private mutating func persist() {
+        do {
+            try saveDismissedNotices(sent, to: file)
+            retrySaveAt = nil
+        } catch {
+            retrySaveAt = Date().addingTimeInterval(5)
+        }
+    }
+
+    mutating func presented(_ alert: ReceptionHealthAlert) {
+        sent = alert.kind == "auth_required" ? ["v2:login"] : ["v2:service"]
+        persist()
+    }
+
+    mutating func next(_ status: [String: Any], runtimeName: String? = nil,
+                       now: Date = Date(), notifierLaunch: Date? = nil) -> ReceptionHealthAlert? {
+        shouldClose = false
+        if let retry = retrySaveAt, now >= retry { persist() }
+        let alert = receptionHealthAlert(status, runtimeName: runtimeName, now: now, notifierLaunch: notifierLaunch)
+        if status["running"] as? Bool == true { stoppedSince = nil }
+        guard let alert else {
+            if !sent.isEmpty { observeRecovery(status, now: now) }
+            return nil
+        }
+        first = nil
+        // Existing dismissals used the symptom and the last successful read.
+        let login = alert.kind == "auth_required"
+        if sent.contains(where: { old in
+            let kinds = login ? ["auth_required"] : ["heartbeat_stalled", "sidebar_stalled", "worker_stopped"]
+            return kinds.contains { old == $0 + ":" + alert.readKey }
+        }) { presented(alert) }
+        if sent.contains("v2:login") { return nil }
+        if login { return alert }
+
+        // Daytime interruptions stay in local checks. Reevaluate at the
+        // existing 17:00 preflight even if the old status file hasn't changed.
+        var calendar = Calendar(identifier: .gregorian)
+        calendar.timeZone = TimeZone(identifier: "Asia/Shanghai")!
+        if (9..<17).contains(calendar.component(.hour, from: now)) {
+            shouldClose = true
+            return nil
+        }
+        if sent.contains("v2:service") { return nil }
+        if alert.kind == "worker_stopped" {
+            // Give a supervised restart one short grace period. Repeated
+            // startup failures must not keep extending it.
+            let recorded = healthDate(status["recorded_at_utc"]) ?? now
+            if stoppedSince == nil { stoppedSince = min(recorded, now) }
+            if let since = stoppedSince, now.timeIntervalSince(since) < 30,
+               alert.lastRead.map({ now.timeIntervalSince($0) < 90 }) ?? true { return nil }
+        }
+        return alert
+    }
+
+    private mutating func observeRecovery(_ status: [String: Any], now: Date) {
+        guard status["armed"] as? Bool == true, status["running"] as? Bool == true,
+              status["error"] is NSNull,
+              let account = status["account_id"] as? String, !account.isEmpty,
+              let start = status["started_at_utc"] as? String, let launch = healthDate(start),
+              let tick = healthDate(status["last_tick_at_utc"]),
+              let read = healthDate(status["last_successful_sidebar_read_at"]),
+              [tick, read].allSatisfy({ $0 >= launch && (0...15).contains(now.timeIntervalSince($0)) }) else {
+            first = nil
+            return
+        }
+        guard let sample = first, sample.account == account, sample.start == start,
+              now.timeIntervalSince(sample.at) <= 15 else {
+            first = (account, start, tick, read, now)
+            return
+        }
+        guard now.timeIntervalSince(sample.at) >= 5, tick > sample.at, read > sample.at,
+              tick > sample.tick, read > sample.read else { return }
+        first = nil
+        shouldClose = true
+        sent.removeAll()
+        persist()
+    }
 }
