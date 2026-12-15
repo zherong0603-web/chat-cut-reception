@@ -77,15 +77,31 @@ struct NotifierHealthTest {
                     "last_tick_at_utc":updated,"last_successful_sidebar_read_at":updated]
         }
         precondition(gate.next(broken, now: daytime) == nil)
-        let original = gate.next(broken, now: evening)!
-        precondition(gate.next(broken, now: evening) != nil, "an invisible panel must not consume the alert")
+        let preflight = daytime.addingTimeInterval(3600 + 15 * 60)
+        precondition(gate.next(broken, now: preflight) == nil, "17:15 is outside the reply window")
+        precondition(gate.next(stopped, now: preflight) == nil)
+        precondition(gate.next(broken, now: evening) == nil)
+        let lock = dir.appendingPathComponent("reception-v2.lock")
+        func setOwner() throws {
+            try JSONSerialization.data(withJSONObject: ["pid": ProcessInfo.processInfo.processIdentifier]).write(to: lock)
+        }
+        try setOwner()
+        precondition(gate.next(broken, now: evening.addingTimeInterval(35)) == nil)
+        precondition(gate.next(broken, now: evening.addingTimeInterval(185)) == nil)
+        try FileManager.default.removeItem(at: lock)
+        let later = evening.addingTimeInterval(190)
+        precondition(gate.next(broken, now: later) == nil)
+        let original = gate.next(broken, now: later.addingTimeInterval(31))!
+        precondition(original.kind == "worker_stopped")
+        precondition(gate.next(broken, now: later.addingTimeInterval(32)) != nil, "an invisible panel must not consume the alert")
         gate.presented(original)
         let attrs = try FileManager.default.attributesOfItem(atPath: file.path)
         precondition(attrs[.posixPermissions] as? Int == 0o600)
         gate = ReceptionHealthGate(file: file)
         precondition(gate.next(stopped, now: evening) == nil)
         var other = ReceptionHealthGate(file: dir.appendingPathComponent("other.json"))
-        precondition(other.next(broken, now: evening) != nil)
+        precondition(other.next(broken, now: evening) == nil)
+        precondition(other.next(broken, now: evening.addingTimeInterval(31))?.kind == "worker_stopped")
         var auth = stopped
         auth["error"] = "auth_required"
         let escalation = gate.next(auth, now: evening)!
@@ -104,7 +120,8 @@ struct NotifierHealthTest {
         _ = gate.next(good(10), now: evening.addingTimeInterval(10))
         _ = gate.next(good(16), now: evening.addingTimeInterval(16))
         precondition(gate.shouldClose && loadDismissedNotices(from: file).isEmpty)
-        precondition(gate.next(broken, now: evening.addingTimeInterval(17)) != nil)
+        precondition(gate.next(broken, now: evening.addingTimeInterval(17)) == nil)
+        precondition(gate.next(broken, now: evening.addingTimeInterval(48)) != nil)
         gate.presented(original)
         _ = gate.next(good(20), now: evening.addingTimeInterval(30))
         _ = gate.next(good(21), now: evening.addingTimeInterval(35))
@@ -127,7 +144,37 @@ struct NotifierHealthTest {
         brief["recorded_at_utc"] = clock.string(from: evening.addingTimeInterval(29))
         precondition(restart.next(brief, now: evening.addingTimeInterval(30))?.kind == "worker_stopped")
         let checkTime = daytime.addingTimeInterval(3600)
-        precondition(other.next(broken, now: checkTime)?.kind == "heartbeat_stalled")
+        precondition(other.next(broken, now: checkTime) == nil)
+        try setOwner()
+        var failedRead = good(200)
+        failedRead["error"] = "sidebar_read_failed"
+        failedRead["last_successful_sidebar_read_at"] = clock.string(from: evening)
+        precondition(other.next(failedRead, now: evening.addingTimeInterval(200)) == nil)
+        precondition(other.next(failedRead, now: evening.addingTimeInterval(206)) == nil)
+        failedRead["last_tick_at_utc"] = clock.string(from: evening.addingTimeInterval(207))
+        precondition(other.next(failedRead, now: evening.addingTimeInterval(207))?.kind == "sidebar_stalled")
+        precondition(other.next(broken, now: evening.addingTimeInterval(15*3600)) == nil)
+        var loop = ReceptionHealthGate(file: dir.appendingPathComponent("loop.json"))
+        func failedStartup(_ offset: Double) -> [String: Any] {
+            var row = good(offset)
+            row["running"] = false
+            row["error"] = "browser_open_timeout"
+            row["recorded_at_utc"] = row["last_tick_at_utc"]
+            row["started_at_utc"] = clock.string(from: evening.addingTimeInterval(offset-60))
+            row["last_successful_sidebar_read_at"] = clock.string(from: evening)
+            return row
+        }
+        precondition(loop.next(failedStartup(150), now: evening.addingTimeInterval(150)) == nil)
+        precondition(loop.next(failedStartup(150), now: evening.addingTimeInterval(156)) == nil)
+        precondition(loop.next(failedStartup(220), now: evening.addingTimeInterval(220))?.kind == "worker_stopped")
+        var initial = ReceptionHealthGate(file: dir.appendingPathComponent("initial.json"))
+        for offset in [150.0, 210.0, 270.0] {
+            var noHistory = failedStartup(offset)
+            noHistory["last_successful_sidebar_read_at"] = NSNull()
+            let warning = initial.next(noHistory, now: evening.addingTimeInterval(offset))
+            precondition((warning != nil) == (offset == 270))
+        }
+        print("Quiet preflight, stale reads, live owner, absent owner and independent errors passed")
         print("Per-account alert deduplication, persistence, escalation and verified rearming passed")
         print("Health alerts verified for three accounts and unknown directories")
     }

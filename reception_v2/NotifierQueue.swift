@@ -207,6 +207,8 @@ struct ReceptionHealthGate {
     private var sent: Set<String>
     private var first: (account: String, start: String, tick: Date, read: Date, at: Date)?
     private var stoppedSince: Date?
+    private var failedStart: (account: String, launch: Date, tick: Date, read: Date?)?
+    private var failedRead: (account: String, start: String, tick: Date, at: Date)?
     private var retrySaveAt: Date?
     private(set) var shouldClose = false
 
@@ -234,8 +236,10 @@ struct ReceptionHealthGate {
         shouldClose = false
         if let retry = retrySaveAt, now >= retry { persist() }
         let alert = receptionHealthAlert(status, runtimeName: runtimeName, now: now, notifierLaunch: notifierLaunch)
-        if status["running"] as? Bool == true { stoppedSince = nil }
         guard let alert else {
+            stoppedSince = nil
+            failedStart = nil
+            failedRead = nil
             if !sent.isEmpty { observeRecovery(status, now: now) }
             return nil
         }
@@ -247,26 +251,83 @@ struct ReceptionHealthGate {
             return kinds.contains { old == $0 + ":" + alert.readKey }
         }) { presented(alert) }
         if sent.contains("v2:login") { return nil }
-        if login { return alert }
+        if login {
+            stoppedSince = nil
+            failedStart = nil
+            failedRead = nil
+            return alert
+        }
 
-        // Daytime interruptions stay in local checks. Reevaluate at the
-        // existing 17:00 preflight even if the old status file hasn't changed.
+        // Preflight checks have their own escalation policy. An old snapshot
+        // alone is never evidence that reception has stopped.
         var calendar = Calendar(identifier: .gregorian)
         calendar.timeZone = TimeZone(identifier: "Asia/Shanghai")!
-        if (9..<17).contains(calendar.component(.hour, from: now)) {
+        if (9..<18).contains(calendar.component(.hour, from: now)) {
             shouldClose = true
+            stoppedSince = nil
+            failedStart = nil
+            failedRead = nil
             return nil
         }
         if sent.contains("v2:service") { return nil }
-        if alert.kind == "worker_stopped" {
-            // Give a supervised restart one short grace period. Repeated
-            // startup failures must not keep extending it.
-            let recorded = healthDate(status["recorded_at_utc"]) ?? now
-            if stoppedSince == nil { stoppedSince = min(recorded, now) }
-            if let since = stoppedSince, now.timeIntervalSince(since) < 30,
-               alert.lastRead.map({ now.timeIntervalSince($0) < 90 }) ?? true { return nil }
+        // A replacement can acquire the lock immediately but fail to open
+        // the inbox again. Require two distinct, fresh failures in this shift.
+        if alert.kind == "worker_stopped", status["send_state"] as? String != "stopped",
+           let error = status["error"] as? String, !error.isEmpty,
+           let account = status["account_id"] as? String, !account.isEmpty,
+           let launch = healthDate(status["started_at_utc"]),
+           let tick = healthDate(status["last_tick_at_utc"]), tick >= launch,
+           (0...15).contains(now.timeIntervalSince(tick)),
+           !(9..<18).contains(calendar.component(.hour, from: tick)) {
+            if let old = failedStart, old.account == account, old.read == alert.lastRead,
+               launch > old.launch, (5...180).contains(tick.timeIntervalSince(old.tick)),
+               now.timeIntervalSince(alert.lastRead ?? old.tick) >= 90 {
+                return alert
+            }
+            if failedStart?.account != account || failedStart?.read != alert.lastRead ||
+                failedStart.map({ tick.timeIntervalSince($0.tick) > 180 }) != false {
+                failedStart = (account, launch, tick, alert.lastRead)
+            }
         }
+        if ownerAbsent() {
+            failedRead = nil
+            guard let since = stoppedSince else { stoppedSince = now; return nil }
+            guard now.timeIntervalSince(since) >= 30 else { return nil }
+            return ReceptionHealthAlert(accountName: alert.accountName, kind: "worker_stopped",
+                title: "小红书自动接待已停止", action: "后台未能恢复，可能漏回客户。", lastRead: alert.lastRead)
+        }
+        stoppedSince = nil
+        guard alert.kind == "sidebar_stalled", status["running"] as? Bool == true,
+              let error = status["error"] as? String, !error.isEmpty,
+              let account = status["account_id"] as? String, !account.isEmpty,
+              let start = status["started_at_utc"] as? String, let launch = healthDate(start),
+              let tick = healthDate(status["last_tick_at_utc"]), tick >= launch,
+              (0...15).contains(now.timeIntervalSince(tick)),
+              (status["reply_window"] as? [String:Any])?["allowed"] as? Bool != false else {
+            failedRead = nil
+            return nil
+        }
+        guard let sample = failedRead, sample.account == account, sample.start == start,
+              now.timeIntervalSince(sample.at) <= 15 else {
+            failedRead = (account, start, tick, now)
+            return nil
+        }
+        guard now.timeIntervalSince(sample.at) >= 5, tick > sample.at, tick > sample.tick else { return nil }
         return alert
+    }
+
+    // Check only this account's runtime lock. Signal zero performs an
+    // existence check. An inaccessible or malformed file proves nothing.
+    private func ownerAbsent() -> Bool {
+        let lock = file.deletingLastPathComponent().appendingPathComponent("reception-v2.lock")
+        do {
+            let data = try Data(contentsOf: lock)
+            guard let owner = try JSONSerialization.jsonObject(with: data) as? [String: Any],
+                  let pid = owner["pid"] as? Int32, pid > 1 else { return false }
+            return kill(pid, 0) != 0 && errno == ESRCH
+        } catch let error as CocoaError where error.code == .fileReadNoSuchFile {
+            return true
+        } catch { return false }
     }
 
     private mutating func observeRecovery(_ status: [String: Any], now: Date) {

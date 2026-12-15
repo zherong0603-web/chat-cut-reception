@@ -12,6 +12,7 @@ test('launch agent uses the selected account config and isolated runtime',()=>{
     runtimeDir:'/tmp/reception root/.runtime-b',
     playwrightModule:'/opt/playwright/index.js',
   });
+  assert.doesNotMatch(plist, /<key>ProcessType<\/key>/);
   assert.match(plist,/<string>com\.chatcut\.reception-v2\.bbbbbb<\/string>/);
   assert.match(plist,/<string>\/tmp\/reception root\/reception_v2\/main\.mjs<\/string>/);
   assert.match(plist,/<key>XHS_ACCOUNT_CONFIG<\/key>\s*<string>\/tmp\/reception root\/reception_v2\/config\/account\.local\.json<\/string>/);
