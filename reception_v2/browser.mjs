@@ -92,6 +92,29 @@ function cardTitleLocator(root, card) {
   return root.locator('.chat-tool-wrap .card-box__content-title[title="' + card.title + '"]').filter({ visible: true });
 }
 
+// Avoid long backoff while the two native tabs render in sequence. Poll only
+// local, visible, scoped controls. Keep the strict locator check and time budget.
+async function waitForCardControl(locator, timeout) {
+  const start = performance.now();
+  const deadline = start + timeout;
+  const fastUntil = start + Math.min(timeout, 900);
+  let timer;
+  const expired = new Promise((_, reject) => {
+    timer = setTimeout(() => reject(new Error('native_card_control_timeout')), timeout);
+  });
+  try {
+    while (performance.now() < fastUntil && (await Promise.race([locator.count(), expired])) === 0) {
+      const delay = Math.min(20, fastUntil - performance.now());
+      if (delay > 0) await new Promise(resolve => setTimeout(resolve, delay));
+    }
+    const remaining = Math.floor(deadline - performance.now());
+    if (remaining <= 0) throw new Error('native_card_control_timeout');
+    await Promise.race([locator.waitFor({state:'visible', timeout:remaining}), expired]);
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
 export async function prepareWeComCardPanel(root, cardConfig = DEFAULT_CARD) {
   if (!cardConfig) throw new Error('card_not_enabled');
   const tab = cardConfig.kind === 'lead' ? /^留资卡$/ : /^名片$/;
@@ -105,10 +128,10 @@ export async function prepareWeComCardPanel(root, cardConfig = DEFAULT_CARD) {
       await tool.click({ timeout: 1500 });
     }
   }
-  await segments.waitFor({ state: 'visible', timeout: 1500 });
+  await waitForCardControl(segments, 1500);
   if (await segments.count() !== 1) throw new Error('unique_native_card_tab_required');
   await segments.click({ timeout: 1500 });
-  await cardTitleLocator(root, cardConfig).waitFor({ state: 'visible', timeout: 2000 });
+  await waitForCardControl(cardTitleLocator(root, cardConfig), 2000);
 }
 
 function assertNativeSendAllowed({canSend=()=>true,replySchedule=null,sourcePlatformTimeMs=null,now=Date.now}){

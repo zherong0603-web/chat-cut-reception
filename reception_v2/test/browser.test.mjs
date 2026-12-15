@@ -168,3 +168,50 @@ for (const reason of ['draft','late_edit','assistant']) test('final text click r
     reason!=='assistant'?/draft_changed/:/manual_mode_required/);
   assert.equal(clicked,false);
 });
+
+test('card panel checks late visible controls promptly before the final strict wait', async () => {
+  const {prepareWeComCardPanel} = await import('../browser.mjs');
+  const seen = [];
+  function loading(label, budget) {
+    let remaining = 2;
+    return {
+      filter() { return this; },
+      async count() { return remaining-- > 0 ? 0 : 1; },
+      async waitFor({state,timeout}) {
+        assert.equal(state, 'visible');
+        assert.ok(timeout > 0 && timeout <= budget);
+        assert.ok(remaining < 0, label + ' should already be detected');
+        seen.push(label);
+      },
+      async click() { seen.push('select'); },
+    };
+  }
+  const segment = loading('tab',1500), title = loading('title',2000);
+  const tools = {filter() {return this;}, count:async()=>1, click:async()=>seen.push('tools')};
+  const root = {locator:selector=>selector.includes('d-segment-item') ? segment :
+    selector.includes('d-tabs-header') ? tools : title};
+  await prepareWeComCardPanel(root);
+  assert.deepEqual(seen,['tools','tab','select','title']);
+});
+
+test('a duplicate visible card title still blocks preparation', async () => {
+  const {prepareWeComCardPanel} = await import('../browser.mjs');
+  const tab = {filter(){return this;},count:async()=>1,waitFor:async()=>{},click:async()=>{}};
+  const title = {filter(){return this;},count:async()=>2,waitFor:async()=>{throw Error('ambiguous_title');}};
+  const root = {locator:selector=>selector.includes('d-segment-item') ? tab : title};
+  await assert.rejects(prepareWeComCardPanel(root), /ambiguous_title|exact_native_wecom_card_required/);
+});
+
+test('a stalled local title lookup cannot hold up subsequent conversations', {timeout:1500}, async t => {
+  t.mock.timers.enable({apis:['setTimeout']});
+  const {prepareWeComCardPanel} = await import('../browser.mjs');
+  const tab = {filter(){return this;},count:async()=>1,waitFor:async()=>{},click:async()=>{}};
+  let entered;
+  const reading = new Promise(resolve => {entered = resolve;});
+  const title = {filter(){return this;},count(){entered(); return new Promise(()=>{});}};
+  const root = {locator:selector=>selector.includes('d-segment-item') ? tab : title};
+  const result = assert.rejects(prepareWeComCardPanel(root), /native_card_control_timeout/);
+  await reading;
+  t.mock.timers.tick(2000);
+  await result;
+});
