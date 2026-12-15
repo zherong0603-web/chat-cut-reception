@@ -46,3 +46,28 @@ test('remove only one fresh exact reply from the verified account',()=>{
     assert.ok(!matchesRemoval({...old,...patch},a,req,item));
   assert.ok(!matchesRemoval(old,a,{...req,remove:null},item));
 });
+
+import {followEvidence} from '../comment-view.mjs';
+test('only the matching leaf below the protected customer can be removed',()=>{
+  const a={accountId:'test',accountName:'owner'};
+  const item={uid:'b'.repeat(24),noteId:'c'.repeat(24),title:'t',position:'回复评论(1/1)',
+     body:'customer\nquestion\nseller\nad',active:'seller\nad',parentId:'a'.repeat(24),replyId:'d'.repeat(24)};
+  const old={...a,key:randomUUID(),at:new Date().toISOString(),details:[item]};
+  const req={accountId:a.accountId,details:[item.uid],remove:{batch:old.key,noteId:item.noteId,
+    kind:'advertisement',parentId:item.parentId,replyId:item.replyId}};
+  assert.equal(matchesRemoval(old,a,req,item),true);
+  for(const patch of [{replyId:item.parentId},{parentId:null},{body:item.body+'\ncustomer'},{active:'customer\nquestion'}])
+    assert.equal(matchesRemoval(old,a,req,{...item,...patch}),false);
+  assert.equal(matchesRemoval(old,a,{...req,remove:{...req.remove,replyId:undefined}},item),false);
+});
+
+test('only verified relevant outbound qualifies, never a system greeting or another customer',()=>{
+  const ts=new Date(Date.now()+8*3600000-120000).toISOString().slice(0,19).replace('T',' ');
+  const account={accountId:'id',accountName:'owner'};
+  const item={active:'buyer\nquestion\n'+ts+'\n回复\n删除',title:'note',uid:'user',noteId:'note'};
+  const h=['buyer','该消息由AI小助手发送',ts+' owner','message','没有更多历史消息了','buyer的「笔记评论」','question','note'].join('\n');
+  assert.ok(followEvidence(account,item,h).delivered);
+  assert.ok(!followEvidence(account,item,h.replace('AI小助手','系统')).delivered);
+  for(const text of [h.replace('buyer','other'),h.replace('note','other'),h.replace('question','other'),h+'发送失败',h+'已留资'])
+    assert.throws(()=>followEvidence(account,item,text));
+});

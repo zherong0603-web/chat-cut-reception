@@ -5,6 +5,11 @@ import { acceptsAccountTitle } from './sidebar.mjs';
 
 // Reads have no write capability unless the caller explicitly selected one freshly reviewed item.
 export function matchesRemoval(previous,account,req,item) {
+  const nested=!!req.remove?.replyId;
+  if(nested && (req.remove.kind!=='advertisement'|| !item.parentId || !item.replyId ||
+     req.remove.parentId!==item.parentId || req.remove.replyId!==item.replyId ||
+     !/^[a-f0-9]{24}$/.test(item.parentId) || !/^[a-f0-9]{24}$/.test(item.replyId) ||
+     item.parentId===item.replyId || item.body===item.active || !item.body.endsWith(item.active))) return false;
   if (!req.remove || !['advertisement','negative'].includes(req.remove.kind) ||
       req.accountId!==account.accountId || previous.accountId!==account.accountId ||
       previous.accountName!==account.accountName || !account.accountName ||
@@ -12,12 +17,24 @@ export function matchesRemoval(previous,account,req,item) {
       req.details?.length!==1 || req.details[0]!==item.uid ||
       !/^[a-f0-9]{24}$/.test(item.uid) || !/^[a-f0-9]{24}$/.test(item.noteId) ||
       req.remove.noteId!==item.noteId || !item.title || !item.active ||
-      item.position!=='回复评论(1/1)' || item.body!==item.active ||
+      item.position!=='回复评论(1/1)' || (!nested && item.body!==item.active) ||
       item.active.split('\n').some(v=>v==='作者'||v===account.accountName)) return false;
   const age=Date.now()-Date.parse(previous.at);
   if (!(age>=0 && age<600000)) return false;
   const matches=previous.details.filter(d=>d.uid===item.uid);
-  return matches.length===1 && ['noteId','active','body','title','position'].every(k=>matches[0][k]===item[k]);
+  return matches.length===1 && ['noteId','active','body','title','position',...(nested?['parentId','replyId']:[])].every(k=>matches[0][k]===item[k]);
+}
+
+async function leafIds(modal) {
+  const items=modal.locator('.comment-item:visible');
+  if(await items.count()!==2) return {};
+  const [a,b]=await items.evaluateAll(els=>els.map(e=>({
+    active:e.classList.contains('active'),
+    id:e.getAttribute('data-comment-id')||e.id.replace(/^comment-/,''),
+    parent:e.getAttribute('data-parent-id')||e.getAttribute('data-root-id')
+  })));
+  if(a.active||!b.active||!a.id||a.id!==b.parent||!b.id) return {};
+  return {parentId:a.id,replyId:b.id};
 }
 
 async function removeReviewed(page,modal,thread,account,req,item,check) {
@@ -25,11 +42,15 @@ async function removeReviewed(page,modal,thread,account,req,item,check) {
   if(!matchesRemoval(previous,account,req,item)) throw new Error('target_changed');
   const exact=async()=>{
     await check();
+    if(req.remove.replyId){
+      const latest=await leafIds(modal);
+      if(latest.parentId!==item.parentId||latest.replyId!==item.replyId) throw Error('new_replies');
+    }
     if(!acceptsAccountTitle(await page.title(),account.accountName) ||
        !(await modal.locator('.user_name,.name').allInnerTexts()).some(n=>n.trim()===account.accountName) ||
        (await modal.locator('.title').first().innerText()).trim().split('\n')[0]!==item.title ||
        await thread.count()!==1 || await thread.innerText()!==item.active ||
-       await modal.locator('.comment-item:visible').count()!==1 ||
+       await modal.locator('.comment-item:visible').count()!==(req.remove.replyId?2:1) ||
        await modal.locator('.comment-tree-container').first().innerText()!==item.body ||
        await modal.getByText(/展开.*回复|查看更多回复|查看.*条回复/).count()!==0 ||
        await thread.locator('video:visible, canvas:visible').count()!==0) throw new Error('thread_changed');
@@ -171,11 +192,17 @@ export async function readComments(session, account, req) {
           await Promise.all(pending);
           const matched = [...candidates].filter(([,t])=>t===title);
           const noteId = matched.length===1 ? matched[0][0] : null;
+          const leaf=await leafIds(modal);
+          if(req.follow) {
+            stage='follow_'+req.follow.mode;
+            page.off('response',observe);
+            return await followOne({page,row,modal,thread,close,account,req,check,item:{uid,noteId,title,position,body,active}});
+          }
           if(req.remove) {
             stage='remove_reviewed';
-            return await removeReviewed(page,modal,thread,account,req,{uid,body,active,title,position,noteId},check);
+            return await removeReviewed(page,modal,thread,account,req,{uid,body,active,title,position,noteId,...leaf},check);
           }
-          details.push({uid,body,active,title,position,noteId,proof:proof.toString('base64')});
+          details.push({uid,body,active,title,position,noteId,...leaf,proof:proof.toString('base64')});
           if (index===Number(idx[2])) break;
           await modal.getByText('下一条评论',{exact:true}).click();
           await modal.getByRole('heading',{name:'回复评论('+(index+1)+'/'+idx[2]+')',exact:true}).waitFor();
@@ -205,4 +232,118 @@ export async function readComments(session, account, req) {
     await page.close().catch(()=>{});
     if (!page.isClosed() || !await inboxReady()) throw new Error('inbox_recheck_required');
   }
+}
+
+const followHash=value=>createHash('sha256').update(JSON.stringify(value)).digest('hex');
+const firstMessage='您好，看到您在我们笔记下的留言了。请问您主要想了解哪个国家的仓储或配送服务？';
+const publicText='私您啦～';
+
+export function followEvidence(account,item,history) {
+  const lines=history.split('\n').map(x=>x.trim()).filter(Boolean);
+  const name=item.active.split('\n')[0];
+  const ts=item.active.match(/^\d{4}-\d\d-\d\d \d\d:\d\d:\d\d$/m)?.[0];
+  const delta=Date.now()-Date.parse(ts?.replace(' ','T')+'+08:00');
+  if(!ts || !(delta>=0 && delta<86400000) || !name || !item.title ||
+     lines[0]!==name || !history.includes(item.title) || !history.includes(name+'的「笔记评论」') ||
+     /加载中|已拒收|已拉黑|拒绝接收|不要联系|别联系|不需要了|发送失败|已留资|转人工|人工接待|已撤回|发送中/.test(history)) throw Error('history_unverified');
+  const original=item.active.split('\n')[1]?.trim();
+  if(!original || !history.includes(original) || !history.includes('没有更多历史消息了')) throw Error('comment_mismatch');
+  const historyText=history.split('没有更多历史消息了')[0];
+  const delivered=historyText.split('\n').map(s=>s.trim()).filter(Boolean).some((line,i)=>{
+    const m=line.match(/^(\d{4}-\d\d-\d\d \d\d:\d\d:\d\d) (.+)$/);
+    if(!m || m[2]!==account.accountName || !lines[i+1] || lines[i+1].length<3) return false;
+    const gap=Date.parse(m[1].replace(' ','T')+'+08:00')-Date.parse(ts.replace(' ','T')+'+08:00');
+    return gap>=-60000 && gap<86400000 && lines[i-1]!=='该消息由系统发送' &&
+      (lines[i-1]==='该消息由AI小助手发送'||lines[i+1]===firstMessage);
+  });
+  const key=followHash([account.accountId,item.uid,item.noteId,ts]);
+  return {key,delivered,stamp:followHash([key,item.active,item.title,lines])};
+}
+
+async function followOne({page,row,modal,thread,close,account,req,item,check}) {
+  const {uid,noteId,position,active,body,title}=item;
+  const {mode,batch}=req.follow;
+  if(!['6194e71e000000001000ea2c','66879fef000000001c002839'].includes(account.accountId) || req.remove || !noteId || req.follow.noteId!==noteId || req.details.length!==1 ||
+     await row.count()!==1 || position!=='回复评论(1/1)' || active!==body ||
+     active.includes('已回复') || active.includes('作者') || active.split('\n')[0]===account.accountName)
+    throw Error('not_single_unanswered');
+  const initial=await row.innerText();
+  if(!initial.includes('ID:'+uid) || !initial.includes('未回评') || /已留资|不感兴趣|跟进中|已接手/.test(initial)) throw Error('handled');
+  await close.click();
+  await modal.waitFor({state:'hidden'});
+  await check();
+  const action=row.getByText(initial.includes('未私信')?'私信回复':'查看会话',{exact:true});
+  await action.click();
+  const drawer=page.locator('.session-detail-drawer:visible');
+  await drawer.waitFor();
+  const guide=page.getByRole('button',{name:'我知道了',exact:true});
+  if(await guide.count()===1 && await page.getByText(/可提交.*不采纳.*原因/).isVisible()) await guide.click();
+  const input=drawer.locator('.reply-textarea-box textarea:visible');
+  await input.waitFor();
+  await drawer.getByText('加载中...',{exact:true}).first().waitFor({state:'hidden',timeout:8500});
+  await drawer.getByText('没有更多历史消息了',{exact:true}).first().waitFor({timeout:5000});
+  const read=async()=>{
+    await check();
+    if(await input.inputValue() || await row.innerText()!==initial) throw Error('changed');
+    const raw=(await drawer.innerText()).replace(/^会话详情\s*/,'').trim();
+    return {raw,ev:followEvidence(account,item,raw)};
+  };
+  const {ev,raw}=await read();
+  if(mode!=='inspect'){
+    const health=JSON.parse(fs.readFileSync(path.join(account.runtimeDir,'reception-v2-health.json'),'utf8'));
+    if(health.account_id!==account.accountId || !health.running || health.active_uid===uid || health.error ||
+       !(Date.now()-Date.parse(health.last_successful_sidebar_read_at)<15000) ||
+       !acceptsAccountTitle(await page.title(),account.accountName) || await page.getByRole('row').filter({hasText:uid}).count()!==1)
+      throw Error('identity_or_takeover');
+  }
+  const target={uid,noteId,...ev};
+  if(mode==='inspect') return {inspection:{...target,history:raw.slice(0,600),reviewed:true}};
+  const old=JSON.parse(fs.readFileSync(path.join(account.runtimeDir,'comment-read.json'),'utf8'));
+  const age=Date.now()-Date.parse(old.at);
+  if(old.key!==batch || old.accountId!==account.accountId || old.inspection?.stamp!==ev.stamp ||
+      !(age>=0&&age<300000) || (await read()).ev.stamp!==ev.stamp) throw Error('inspection_changed');
+  const privateKey=followHash([account.accountId,item.uid]);
+  const mark=channel=>fs.writeFileSync(path.join(account.runtimeDir,'comment-'+channel+'-'+(channel==='private'?privateKey:ev.key)),
+    new Date().toISOString(),{mode:0o600,flag:'wx'});
+  if(mode==='private'){
+    if(ev.delivered || !initial.includes('未私信') || /该消息由|已发送|已回复|转接|接待中/.test(raw) ||
+       !raw.includes('没有更多历史消息了') || raw.split('没有更多历史消息了')[0].split('\n').filter(v=>v.trim()).some((v,i)=>i>0 && !v.includes('24小时内最多只能发1条文字消息')) || !await input.isEditable()) throw Error('existing_conversation');
+    const message=firstMessage;
+    await input.fill(message);
+    await check();
+    const after=await drawer.innerText();
+    if(after.split('没有更多历史消息了')[0].trim()!==raw.split('没有更多历史消息了')[0].trim() &&
+        after.replace(/^会话详情\s*/,'').split('没有更多历史消息了')[0].trim()!==raw.split('没有更多历史消息了')[0].trim()) throw Error('new_message');
+    if(await input.inputValue()!==message || await row.innerText()!==initial ||
+       !((await input.getAttribute('placeholder'))||'').includes('回车键')) throw Error('draft_changed');
+    mark('private');
+    await input.press('Enter');
+    await drawer.getByText(message,{exact:true}).first().waitFor({timeout:5000});
+    return {inspection:{uid,noteId,submitted:'private',needsReadback:true}};
+  }
+  if(mode!=='public'||!ev.delivered) throw Error('no_private_receipt');
+  await drawer.locator('.d-drawer-close:visible').click({timeout:2500});
+  await drawer.waitFor({state:'hidden'});
+  await row.getByText('评论回复',{exact:true}).click();
+  await thread.waitFor();
+  const editor=modal.getByPlaceholder('请输入回复内容',{exact:true});
+  const guard=async()=>{
+    await check();
+    if(await row.innerText()!==initial || await thread.innerText()!==active ||
+       await modal.locator('.comment-tree-container').innerText()!==body ||
+       (await modal.locator('.title').first().innerText()).trim().split('\n')[0]!==title ||
+       !(await modal.locator('.user_name,.name').allInnerTexts()).some(n=>n.trim()===account.accountName))
+      throw Error('changed');
+  };
+  await guard();
+  if(await editor.inputValue()) throw Error('draft');
+  await editor.fill(publicText);
+  await guard();
+  if(await editor.inputValue()!==publicText) throw Error('draft_changed');
+  const send=modal.getByRole('button',{name:'发送',exact:true});
+  if(!await send.isEnabled()) throw Error('disabled');
+  mark('public');
+  await send.click({timeout:2500});
+  await modal.getByText(publicText,{exact:true}).first().waitFor({timeout:4500}).catch(()=>{});
+  return {inspection:{uid,noteId,submitted:'public',needsReadback:true}};
 }
