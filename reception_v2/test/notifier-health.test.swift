@@ -31,6 +31,13 @@ struct NotifierHealthTest {
         }
         status = healthy
         status["last_tick_at_utc"] = stale
+        status["last_successful_sidebar_read_at"] = stale
+        let outage = receptionHealthAlert(status, now: now)!
+        precondition(!outage.title.contains("心跳"))
+        status["last_tick_at_utc"] = fresh
+        precondition(receptionHealthAlert(status, now: now)?.incidentID == outage.incidentID)
+        status = healthy
+        status["last_tick_at_utc"] = stale
         precondition(receptionHealthAlert(status, now: now)?.kind == "heartbeat_stalled")
         status = healthy
         status["last_successful_sidebar_read_at"] = stale
@@ -40,6 +47,15 @@ struct NotifierHealthTest {
         status["send_state"] = "stopped"
         precondition(receptionHealthAlert(status, now: now)?.kind == "worker_stopped")
         precondition(receptionHealthAlert(status, runtimeName: ".runtime-yqn", now: now)?.accountName == "运去哪（YQN）海外仓")
+        status["recorded_at_utc"] = stale
+        let launch = now.addingTimeInterval(-1)
+        precondition(receptionHealthAlert(status, now: now, notifierLaunch: launch) == nil)
+        precondition(receptionHealthAlert(status, now: now.addingTimeInterval(11), notifierLaunch: launch)?.kind == "worker_stopped")
+        status["recorded_at_utc"] = fresh
+        precondition(receptionHealthAlert(status, now: now, notifierLaunch: launch)?.kind == "worker_stopped")
+        status["error"] = "auth_required"
+        status["recorded_at_utc"] = stale
+        precondition(receptionHealthAlert(status, now: now, notifierLaunch: launch)?.kind == "auth_required")
         print("Health alerts verified for three accounts and unknown directories")
     }
 }

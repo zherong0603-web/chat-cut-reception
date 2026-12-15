@@ -30,14 +30,18 @@ export function validateSidebarSnapshot(snapshot, expected) {
 export async function readSidebar(page, expected, {fullScan=false}={}) {
   if (!page || typeof page.evaluate !== 'function') throw new TypeError('existing_page_required');
   if(!fullScan){
-    await page.evaluate(() => {
+    const moved = await page.evaluate(() => {
       const rendered=el=>el?.checkVisibility?el.checkVisibility({checkOpacity:true,checkVisibilityCSS:true}):Boolean(el?.getClientRects?.().length);
       const scroller=Array.from(document.querySelectorAll('.vue-recycle-scroller.scroller')).filter(rendered)
         .filter(el=>el.scrollHeight>el.clientHeight).sort((a,b)=>(b.scrollHeight-b.clientHeight)-(a.scrollHeight-a.clientHeight))[0];
-      if(scroller)scroller.scrollTop=0;
+      if (!scroller || scroller.scrollTop === 0) return false;
+      scroller.scrollTop = 0;
+      return true;
     });
-    if(typeof page.waitForTimeout==='function')await page.waitForTimeout(40);
-    else await new Promise(resolve=>setTimeout(resolve,40));
+    if (moved) {
+      if(typeof page.waitForTimeout==='function')await page.waitForTimeout(40);
+      else await new Promise(resolve=>setTimeout(resolve,40));
+    }
   }
   const snapshot = await page.evaluate(() => {
     const rendered = el => el?.checkVisibility ? el.checkVisibility({ checkOpacity: true, checkVisibilityCSS: true }) : Boolean(el?.getClientRects?.().length);

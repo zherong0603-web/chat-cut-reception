@@ -215,3 +215,46 @@ test('a stalled local title lookup cannot hold up subsequent conversations', {ti
   t.mock.timers.tick(2000);
   await result;
 });
+
+for(const visible of [true,false]) test('exact enterprise button avoids redundant hover only if visible: '+visible,async()=>{
+  const {verifiedCardButton}=await import('../browser.mjs');
+  let hovers=0,enabled=true;
+  const button={count:async()=>1,isVisible:async()=>visible||hovers>0,evaluate:async()=>true,isEnabled:async()=>enabled};
+  const box={count:async()=>1,locator(){return this;},hover:async()=>{hovers++;},getByRole:()=>button};
+  const title={filter(){return this;},count:async()=>1,locator:()=>box};
+  const root={locator:()=>title};
+  const card={title:'test'};
+  assert.equal(await verifiedCardButton(root,card),button);
+  assert.equal(hovers,visible?0:1);
+  enabled=false;
+  await assert.rejects(verifiedCardButton(root,card),/unique_enabled_card_send_required/);
+  title.count=async()=>2;
+  await assert.rejects(verifiedCardButton(root,card),/exact_native_wecom_card_required/);
+});
+
+test('obscured send button still requires hover even when it has a visible bounding box',async()=>{
+  const {verifiedCardButton}=await import('../browser.mjs');
+  let hovers=0;
+  const button={count:async()=>1,isVisible:async()=>true,isEnabled:async()=>true,evaluate:async()=>false};
+  const box={count:async()=>1,locator(){return this;},hover:async()=>{hovers++;},getByRole:()=>button};
+  const root={locator:()=>({filter(){return this;},count:async()=>1,locator:()=>box})};
+  await verifiedCardButton(root,{title:'test'});
+  assert.equal(hovers,1);
+});
+
+test('only an active, hydrated and scoped thread avoids the repeated click',async()=>{
+  for(const hydrated of [true,false]){
+    let clicks=0,wait=0,checked=0;
+    const row={getAttribute:()=> 'Total-'+scope.conversationId,checkVisibility:()=>true,click:()=>clicks++};
+    const msg={checkVisibility:()=>true,id:'id_'+scope.accountId+'.'+(hydrated?scope.conversationId:'other')+'.1'};
+    const page={evaluate:async(fn,arg)=>{
+      globalThis.document={querySelectorAll:sel=>sel==='.im-msg-item'?[msg]:[row]};
+      try{return fn(arg);}finally{delete globalThis.document;}
+    },waitForTimeout:async ms=>{wait+=ms;},waitForFunction:async()=>{checked++;}};
+    const mode=async()=>({scopeReady:true,conversationId:scope.conversationId,activeKey:'Total-'+scope.conversationId});
+    await selectVisibleConversation(page,scope,mode);
+    assert.equal(clicks,hydrated?0:1);
+    assert.equal(wait,hydrated?0:50);
+    assert.equal(checked,1);
+  }
+});

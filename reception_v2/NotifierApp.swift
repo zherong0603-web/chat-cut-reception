@@ -30,6 +30,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private let runtime = runtimeDirectory()
     var panel: CardPanel?
     private var timer: Timer?
+    private let notifierLaunch = Date()
     private var healthPanel: CardPanel?
     private var shownIncident: String?
     private var dismissedIncident: String?
@@ -99,7 +100,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         let url = runtime.appendingPathComponent("reception-v2-health.json")
         guard let data = try? Data(contentsOf: url),
               let status = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { return }
-        guard let alert = receptionHealthAlert(status, runtimeName: runtime.lastPathComponent) else {
+        guard let alert = receptionHealthAlert(status, runtimeName: runtime.lastPathComponent, notifierLaunch: notifierLaunch) else {
             healthPanel?.orderOut(nil)
             healthPanel = nil
             shownIncident = nil

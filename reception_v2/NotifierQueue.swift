@@ -151,7 +151,8 @@ struct ReceptionHealthAlert {
     let lastRead: Date?
 
     var incidentID: String {
-        kind + ":" + (lastRead.map { String($0.timeIntervalSince1970) } ?? "none")
+        let reason = kind == "heartbeat_stalled" ? "sidebar_stalled" : kind
+        return reason + ":" + (lastRead.map { String($0.timeIntervalSince1970) } ?? "none")
     }
 }
 
@@ -164,7 +165,7 @@ private func healthAccount(_ runtimeName: String?) -> (name: String, launcher: S
     }
 }
 
-func receptionHealthAlert(_ status: [String: Any], runtimeName: String? = nil, now: Date = Date()) -> ReceptionHealthAlert? {
+func receptionHealthAlert(_ status: [String: Any], runtimeName: String? = nil, now: Date = Date(), notifierLaunch: Date? = nil) -> ReceptionHealthAlert? {
     guard status["armed"] as? Bool == true else { return nil }
     let account = healthAccount(runtimeName)
     let clock = ISO8601DateFormatter()
@@ -182,13 +183,17 @@ func receptionHealthAlert(_ status: [String: Any], runtimeName: String? = nil, n
             ?? "暂时无法确认是哪个账号，请先核对接待自检结果。"
         issue = ("auth_required", "紧急：小红书登录失效，自动接待已停止", action)
     } else if status["running"] as? Bool == false {
+        // The old worker's intentional stop may still be on disk before the first read.
+        if status["send_state"] as? String == "stopped", let launch = notifierLaunch,
+           let recorded = date("recorded_at_utc"), recorded < launch,
+           now.timeIntervalSince(launch) < 10 { return nil }
         issue = ("worker_stopped", "紧急：小红书自动接待已停止", "后台服务当前未运行，请查看接待自检。")
     } else if date("last_tick_at_utc").map({ now.timeIntervalSince($0) > 90 }) ?? true {
-        issue = ("heartbeat_stalled", "紧急：小红书接待心跳中断", "后台状态已超过 90 秒未更新，请查看接待自检。")
+        issue = ("heartbeat_stalled", "紧急：小红书接待状态未更新", "超过 90 秒没收到新状态，暂时无法确认能否回复。")
     } else if lastRead.map({ now.timeIntervalSince($0) > 90 }) ?? true {
         // A new worker may need time to finish its initial read.
         if lastRead == nil, let started = date("started_at_utc"), now.timeIntervalSince(started) <= 90 { return nil }
-        issue = ("sidebar_stalled", "紧急：小红书消息读取中断", "后台未取得新消息读取记录，请查看接待自检。")
+        issue = ("sidebar_stalled", "紧急：小红书消息读取中断", "超过 90 秒没能读取私信，可能漏回客户。")
     } else { return nil }
     return ReceptionHealthAlert(accountName: account.name, kind: issue.0, title: issue.1, action: issue.2, lastRead: lastRead)
 }

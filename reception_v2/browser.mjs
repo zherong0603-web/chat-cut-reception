@@ -148,9 +148,19 @@ export async function verifiedCardButton(root, cardConfig) {
     throw new Error('personal_card_number_mismatch');
   if (cardConfig.kind === 'lead' && !(await cardElement.innerText()).replace(/\s/g,'').includes('收集内容：微信号'))
     throw new Error('lead_card_field_mismatch');
-  await cardElement.hover({ timeout: 1000 });
   const button = cardElement.getByRole('button', { name: '发送', exact: true });
-  if (await button.count() !== 1 || !(await button.isEnabled())) throw new Error('unique_enabled_card_send_required');
+  const matches = await button.count();
+  if (matches > 1) throw new Error('unique_enabled_card_send_required');
+  // A transparent or covered control can have a visible bounding box.
+  const exposed = matches === 1 && await button.isVisible?.() && await button.evaluate?.(el => {
+    if (!el.checkVisibility?.({checkOpacity:true,checkVisibilityCSS:true})) return false;
+    const rect = el.getBoundingClientRect();
+    const hit = el.ownerDocument.elementFromPoint(rect.left+rect.width/2,rect.top+rect.height/2);
+    return !!hit && el.contains(hit);
+  }, undefined, {timeout:150}).catch(() => false);
+  if (!exposed) await cardElement.hover({ timeout: 1000 });
+  if (await button.count() !== 1 || (button.isVisible && !await button.isVisible()) ||
+      !(await button.isEnabled())) throw new Error('unique_enabled_card_send_required');
   return button;
 }
 
@@ -429,7 +439,7 @@ export function modeMatchesScope(mode, scope) {
 
 export async function selectVisibleConversation(page, scope, modeFn) {
   for (let attempt = 0; attempt < 40; attempt++) {
-    const clicked = await page.evaluate(({ conversationId }) => {
+    const clicked = await page.evaluate(({ accountId, conversationId, reuse }) => {
       const rendered = el => el?.checkVisibility ? el.checkVisibility({ checkOpacity: true, checkVisibilityCSS: true }) : Boolean(el?.getClientRects?.().length);
       let rows = Array.from(document.querySelectorAll('.sx-contact-item')).filter(rendered)
         .filter(row => row.getAttribute('data-key') === 'Total-' + conversationId);
@@ -442,11 +452,18 @@ export async function selectVisibleConversation(page, scope, modeFn) {
         scroller.scrollTop=next>=max?0:next;
         return false;
       }
+      if (reuse) {
+        const active = Array.from(document.querySelectorAll('.sx-contact-item.active')).filter(rendered);
+        const prefixes = ['id_' + accountId + '.' + conversationId + '.', 'id_' + conversationId + '.' + accountId + '.'];
+        if (active.length === 1 && active[0] === rows[0] &&
+            Array.from(document.querySelectorAll('.im-msg-item')).filter(rendered)
+              .some(item => prefixes.some(prefix => (item.id || '').startsWith(prefix)))) return 'already_active';
+      }
       rows[0].click();
       return true;
-    }, { conversationId: scope.conversationId });
+    }, { accountId: scope.accountId, conversationId: scope.conversationId, reuse: attempt === 0 });
     if (clicked) {
-      await page.waitForTimeout(50);
+      if (clicked !== 'already_active') await page.waitForTimeout(50);
       const mode = await modeFn(scope);
       if (modeMatchesScope(mode, scope)) {
         if (typeof page.waitForFunction === 'function') {

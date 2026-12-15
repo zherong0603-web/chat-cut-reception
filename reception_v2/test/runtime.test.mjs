@@ -199,3 +199,63 @@ test('busy polling still samples the active conversation without starting anothe
     fs.rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test('persistent denied health renames request one supervised recovery, never an extra poll or fake read',async t=>{
+  const dir=root(), file=path.join(dir,'reception-v2-health.json');
+  let denied=false,requests=0,reads=0;
+  const rename=fs.renameSync;
+  t.mock.method(console,'error',()=>{});
+  t.mock.method(fs,'renameSync',(src,dst)=>{
+    if(denied && dst===file) throw Object.assign(new Error('private'),{code:'EPERM',syscall:'rename'});
+    return rename(src,dst);
+  });
+  const daemon=createRuntime({runtimeDir:dir,accountId:'a',armed:true,initialRelease:()=>{},deps:{
+    launchBrowser:async()=>({}),closeBrowser:async()=>{},onHealthStorageFault:()=>{requests++;},
+    orchestrator:{sweepVisibleOverdue:async()=>({successfulRead:true}),pollOnce:async()=>{reads++;return {successfulRead:true};}},
+  }});
+  try{
+    await daemon.start();
+    denied=true;
+    for(let i=0;i<3;i++)await assert.rejects(daemon.tick(),{code:'EPERM'});
+    assert.equal(requests,0);
+    denied=false;
+    await daemon.tick();
+    const last=readHealth(dir);
+    denied=true;
+    for(let i=0;i<4;i++)await assert.rejects(daemon.tick(),{code:'EPERM'});
+    assert.equal(requests,1);
+    assert.deepEqual(readHealth(dir),last);
+    assert.equal(reads,8);
+    await assert.rejects(daemon.tick(),/recovery_pending/);
+    assert.equal(requests,1);
+    assert.equal(reads,8);
+  }finally{denied=false;await daemon.stop();fs.rmSync(dir,{recursive:true,force:true});}
+});
+
+test('denied startup never loops through supervised restarts before a successful publication',async t=>{
+  const dir=root(), file=path.join(dir,'reception-v2-health.json');
+  const rename=fs.renameSync;
+  const order=[];
+  let denied=true;
+  t.mock.method(console,'error',()=>{});
+  t.mock.method(fs,'renameSync',(from,to)=>{
+    if(denied&&to===file)throw Object.assign(new Error(),{code:'EACCES',syscall:'rename'});
+    return rename(from,to);
+  });
+  const daemon=createRuntime({runtimeDir:dir,accountId:'a',armed:true,initialRelease:()=>order.push('release'),deps:{
+    launchBrowser:async()=>({}),closeBrowser:async()=>order.push('close'),onHealthStorageFault:()=>order.push('handoff'),
+    orchestrator:{sweepVisibleOverdue:async()=>({successfulRead:true}),pollOnce:async()=>({successfulRead:true}),
+      drainReceipts:async()=>order.push('drain')},
+  }});
+  try{
+    await daemon.start();
+    for(let i=0;i<6;i++)await assert.rejects(daemon.tick(),{code:'EACCES'});
+    assert.deepEqual(order,[]);
+    assert.equal(fs.existsSync(file),false);
+    denied=false;await daemon.tick();
+    denied=true;
+    for(let i=0;i<4;i++)await assert.rejects(daemon.tick(),{code:'EACCES'});
+    await daemon.stop();
+    assert.deepEqual(order,['handoff','drain','close','release']);
+  }finally{fs.rmSync(dir,{recursive:true,force:true});}
+});

@@ -69,7 +69,15 @@ export function createRuntime({runtimeDir,accountId,armed=false,pilotOne=false,d
   if(pilotOne&&!armed)throw new Error('pilot_requires_armed_runtime');
   let release=initialRelease,browser=null,timer=null,startedAt=null,lastError=null,currentTick=null,lastSweep=null;
   const healthPath=path.join(runtimeDir,HEALTH);
-  let healthWriteFailed = false;
+  let healthWriteFailed = false, publicationFailure = null, hasPublished = false;
+  let deniedTicks = 0, recoveryPending = false;
+  function deniedRename(error) {
+    return error && error === publicationFailure && error.syscall === 'rename' &&
+      ['EPERM', 'EACCES'].includes(error.code);
+  }
+  function managed() {
+    return armed && !pilotOne && typeof deps.onHealthStorageFault === 'function' && !deps.isStopping?.();
+  }
   function writeHealth({successfulRead=false,candidates=null,activeUid=null,sendState='idle',error=null,replyWindow=null}={}){
     const previous=readHealth(runtimeDir);const now=new Date().toISOString();
     const record={version:1,account_id:accountId,armed,running:Boolean(release),started_at_utc:startedAt,
@@ -77,7 +85,11 @@ export function createRuntime({runtimeDir,accountId,armed=false,pilotOne=false,d
       candidates,active_uid:activeUid,send_state:sendState,reply_window:replyWindow||deps.replySchedule?.state?.()||null,error:error?String(error).replace(/[^A-Za-z0-9_:-]/g,'_').slice(0,120):null,recorded_at_utc:now};
     try {
       atomicJson(healthPath, record);
+      publicationFailure = null;
+      deniedTicks = 0;
+      hasPublished = true;
     } catch (error) {
+      publicationFailure = error;
       if (!healthWriteFailed) {
         healthWriteFailed = true;
         // Do not log the exception message or file paths from the filesystem.
@@ -104,27 +116,47 @@ export function createRuntime({runtimeDir,accountId,armed=false,pilotOne=false,d
       catch(error){if(isNavigationRecoveryError(error)&&typeof deps.recoverBrowserNavigation==='function'){await deps.recoverBrowserNavigation();result=await poll();}else if(isFatalBrowserError(error)){await recoverBrowser();result=await poll();}else throw error;}
       if(armed&&deps.orchestrator){lastError=result?.failed?.length?result.failed[0].error:null;const health=writeHealth({successfulRead:result?.successfulRead===true,candidates:result?.processed??null,activeUid:result?.result?.uid||null,sendState:result?.reply_window?.allowed===false?'outside_hours':result?.failed?.length?'row_failed':'idle',error:lastError,replyWindow:result?.reply_window||null});await deps.afterTick?.();return health;}
       lastError=null;return writeHealth({successfulRead:true,candidates:result.rows?.length??0,sendState:'read_only',replyWindow:result?.reply_window||null});
-    }catch(error){lastError=error.message;return writeHealth({sendState:isFatalBrowserError(error)?'browser_recovery_failed':'idle',error:error.message});}
+    }catch(error){
+      if (error === publicationFailure) throw error;
+      lastError=error.message;return writeHealth({sendState:isFatalBrowserError(error)?'browser_recovery_failed':'idle',error:error.message});}
   }
   function tick() {
+    if (recoveryPending) return Promise.reject(new Error('recovery_pending'));
     if (currentTick) {
       if (armed && deps.orchestrator?.observeBusyOpening) {
         void Promise.resolve().then(() => deps.orchestrator.observeBusyOpening()).catch(() => {});
       }
       return currentTick;
     }
-    currentTick = runTick().finally(() => { currentTick = null; });
+    currentTick = runTick().catch(error => {
+      // Only one failed publication per poll counts. A new worker must have
+      // published at least once before it can hand off to its supervisor.
+      deniedTicks = deniedRename(error) ? deniedTicks + 1 : 0;
+      if (deniedTicks >= 4 && hasPublished && managed()) {
+        recoveryPending = true;
+        clearInterval(timer);
+        timer = null;
+        deps.onHealthStorageFault();
+      }
+      throw error;
+    }).finally(() => { currentTick = null; });
     return currentTick;
   }
   async function start(){
     if(browser)return status();
     if(!release)release=acquireRuntimeLock(runtimeDir);startedAt=new Date().toISOString();
     try{
-      browser=await deps.launchBrowser();if(!armed){try{const sidebar=await deps.readSidebar();writeHealth({successfulRead:true,candidates:sidebar.rows?.length??0,sendState:'read_only'});}catch(error){lastError=error.message;writeHealth({error:error.message,sendState:'read_only'});}}else if(deps.orchestrator){lastSweep=await deps.orchestrator.sweepVisibleOverdue(pilotOne?{maxRows:1,contactScan:false,processToday:true}:{processToday:true});writeHealth({successfulRead:lastSweep?.successfulRead===true,candidates:lastSweep?.processed??0,activeUid:lastSweep?.results?.[0]?.uid||null,sendState:lastSweep?.reply_window?.allowed===false?'outside_hours':'armed',error:lastSweep?.failed?.[0]?.error||null,replyWindow:lastSweep?.reply_window||null});if(pilotOne){await stop();return status();}}
+      browser=await deps.launchBrowser();if(!armed){try{const sidebar=await deps.readSidebar();writeHealth({successfulRead:true,candidates:sidebar.rows?.length??0,sendState:'read_only'});}catch(error){lastError=error.message;writeHealth({error:error.message,sendState:'read_only'});}}else if(deps.orchestrator){lastSweep=await deps.orchestrator.sweepVisibleOverdue(pilotOne?{maxRows:1,contactScan:false,processToday:true}:{processToday:true});
+        try { writeHealth({successfulRead:lastSweep?.successfulRead===true,candidates:lastSweep?.processed??0,activeUid:lastSweep?.results?.[0]?.uid||null,sendState:lastSweep?.reply_window?.allowed===false?'outside_hours':'armed',error:lastSweep?.failed?.[0]?.error||null,replyWindow:lastSweep?.reply_window||null}); }
+        catch (error) {
+          // Permanent denial on startup must not cause a restart loop.
+          if (!deniedRename(error) || !managed()) throw error;
+        }
+        if(pilotOne){await stop();return status();}}
       timer=setInterval(()=>{void tick().catch(()=>{});},POLL_INTERVAL_MS);timer.unref?.();return status();
     }catch(error){lastError=error.message;await deps.orchestrator?.drainReceipts?.();await deps.closeBrowser?.();release?.();release=null;writeHealth({error:error.message});throw error;}
   }
-  async function stop(){if(timer){clearInterval(timer);timer=null;}if(currentTick){try{await currentTick;}catch{}}try{await deps.orchestrator?.drainReceipts?.();await deps.closeBrowser?.();}finally{release?.();release=null;writeHealth({sendState:'stopped'});}}
+  async function stop(){if(timer){clearInterval(timer);timer=null;}if(currentTick){try{await currentTick;}catch{}}try{await deps.orchestrator?.drainReceipts?.();await deps.closeBrowser?.();}finally{release?.();release=null;if(!recoveryPending)writeHealth({sendState:'stopped'});}}
   function status(){return{...readHealth(runtimeDir),accountId,armed,pilotOne,running:Boolean(release),last_error:lastError,last_sweep:lastSweep};}
   return{start,tick,stop,status};
 }

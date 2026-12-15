@@ -115,9 +115,29 @@ if(command==='login'){
     }
   }
   deps.afterTick=()=>notifier.flushAcknowledgements();
-  const pilotOne=args.includes('--pilot-one');const daemon=createRuntime({runtimeDir:runtime,accountId:ACCOUNT_ID,armed,pilotOne,deps:{...deps,replySchedule},initialRelease:lockRelease});
-  const shutdown=async()=>{lifecycle.stopping=true;await daemon.stop();await stopNotifier();process.exit(0);};process.on('SIGTERM',shutdown);process.on('SIGINT',shutdown);
-  try{await daemon.start();}catch(error){await stopNotifier();throw error;}
+  const pilotOne=args.includes('--pilot-one');
+  const suffix = new Map([['.runtime',''],['.runtime-yqn','.yqn'],['.runtime-yunquna','.yunquna']]).get(path.basename(runtime));
+  const supervised = process.ppid === 1 && suffix !== undefined &&
+    process.env.XPC_SERVICE_NAME === 'com.chatcut.reception-v2' + suffix;
+  async function shutdown(recover = false) {
+    if (lifecycle.stopping) return;
+    lifecycle.stopping = true;
+    try { await daemon.stop(); }
+    catch { console.error('reception_shutdown_failed'); }
+    // Keep the independent alert alive across a supervised handoff.
+    if (!recover) await stopNotifier().catch(() => console.error('notifier_stop_failed'));
+    process.exit(recover ? 1 : 0);
+  }
+  const daemon=createRuntime({runtimeDir:runtime,accountId:ACCOUNT_ID,armed,pilotOne,
+    deps:{...deps,replySchedule,onHealthStorageFault:supervised ? () => {void shutdown(true);} : undefined},
+    initialRelease:lockRelease});
+  process.on('SIGTERM',()=>void shutdown());
+  process.on('SIGINT',()=>void shutdown());
+  try { await daemon.start(); }
+  catch (error) {
+    if (!supervised || !armed || pilotOne) await stopNotifier();
+    throw error;
+  }
   if (!pilotOne && fs.existsSync(path.join(runtime,'comment-read.enabled'))) {
     try {
       const {startCommentReader} = await import('./comment-reader.mjs');

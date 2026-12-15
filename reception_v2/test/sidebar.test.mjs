@@ -47,3 +47,18 @@ test('readSidebar waits for the all-conversation list to hydrate after switching
   const page={evaluate:async()=>{calls++;if(calls===1)return undefined;if(calls===2)return current;if(calls===4)return{...valid,rows:[]};return valid;},waitForTimeout:async()=>{}};
   const value=await readSidebar(page,expected);assert.equal(value.rows.length,1);assert(calls>=4);
 });
+
+test('already at the newest row does not need a 40ms render delay',async()=>{
+  for(const top of [0,60]){
+    const scroller={scrollTop:top,scrollHeight:400,clientHeight:100,checkVisibility:()=>true};
+    let calls=0,wait=0;
+    const page={evaluate:async fn=>{
+      if(calls++)return valid;
+      globalThis.document={querySelectorAll:()=>[scroller]};
+      try{return fn();}finally{delete globalThis.document;}
+    },waitForTimeout:async ms=>{wait+=ms;}};
+    assert.equal((await readSidebar(page,expected)).rows.length,1);
+    assert.equal(scroller.scrollTop,0);
+    assert.equal(wait,top?40:0);
+  }
+});
