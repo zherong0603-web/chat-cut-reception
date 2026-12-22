@@ -13,7 +13,7 @@ const contactAddedPattern = /^(?:我(?:已(?:经)?|刚)?(?:加你们?了|加了�
 const addedPrefix = /^(?:(?:你们?的?)?(?:企微|企业微信|微信)我?(?:已(?:经)?|刚)?(?:添加|加上|加过|加了)了?|我?(?:已经|已|刚)?(?:加过|添加了?|加上了?|加了|加)你们?(?:的)?(?:企微|企业微信|微信)了?|我?(?:已经|已|刚)(?:加过|添加|加上|加)(?:企微|企业微信|微信)了?)(?=$|怎么|如何|报价|还有|请问|想问|想了解|能否|麻烦|可以|发个)/;
 const addedClause = part => contactAddedPattern.test(part) || addedPrefix.test(part);
 const contactClauses = text => String(text || '').split(/[\n，。！；,.!;]/).map(part => part.trim()).filter(Boolean);
-const supportWaitingPattern = /(?:客服|企微|企业微信|你们).{0,8}(?:还没|没有|没|未|不).{0,4}(?:回复|回我)|^(?:(?:你们?|客服)(?:都|还)?)?(?:还)?没(?:有)?上班(?:吗|么)?(?:还)?[吗么？?。！!\s]*$/;
+const supportWaitingPattern = /(?:想加.{0,10}没人|没人(?:理|回|接待)|(?:发小红书|小红书上)避雷)|(?:客服|企微|企业微信|你们).{0,8}(?:还没|没有|没|未|不).{0,4}(?:回复|回我)|^(?:(?:你们?|客服)(?:都|还)?)?(?:还)?没(?:有)?上班(?:吗|么)?(?:还)?[吗么？?。！!\s]*$/;
 
 function customerContext(customerText, history) {
   const values=[String(customerText||'').trim()];
@@ -128,7 +128,7 @@ export function composeReply({ customerText, facts, conversationId, avoidTexts =
     nextState: ConversationState.STOPPED, needsHuman: false, offerCard: false, intent,
   };
   if (intent.kind === 'support_waiting') return {
-    text: '让您久等了。我先把您还没收到回复的情况记下来。',
+    text: '很抱歉让您久等了，现在是夜间值班。客服上班后会优先跟进您的问题。',
     nextState: ConversationState.NEEDS_HUMAN, needsHuman: true, offerCard: false, intent,
   };
 

@@ -226,3 +226,13 @@ test('obvious Chinese and English peer profile names are detected',async()=>{
   for(const nickname of ['ABC Logistics','Freight Forwarder','Overseas Warehouse','深圳物流公司','美国尾程服务','chenyuanqing全美提柜卡派'])assert.equal(isPeerProfile(nickname),true,nickname);
   for(const nickname of ['跨境卖家','Amazon Seller','DTC品牌','个人用户'])assert.equal(isPeerProfile(nickname),false,nickname);
 });
+
+test('night complaint goes to community operations without another invitation',()=>{
+  for(const customerText of ['想加个海外仓都没人','你们一直不回复','我都想发小红书避雷了']){
+    const r=composeReply({customerText,facts,wecomAdded:true,conversationId:'complaint'});
+    assert.equal(r.intent.kind,'support_waiting');
+    assert.match(r.text,/上班后.*优先/);
+    assert.doesNotMatch(r.text,/明天|马上|加我|销售/);
+    assert.equal(r.offerCard,false);
+  }
+});

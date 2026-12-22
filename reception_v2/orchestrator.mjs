@@ -335,7 +335,7 @@ export function createOrchestrator(deps) {
         await enqueue({ kind: 'ready_to_follow', accountId: scoped.accountId, conversationId: scoped.conversationId,
           customer: scoped.nickname || row.uid, need: customerText || '已进线客户',
           contact: verified.map(contactDisplay).join('；'),
-          completed: '已读取当前客户资料', next: '请销售马上联系客户', details: { contacts: verified, candidates, customerMessages, customerText, customerMessageTimeMs: customerMessage?.platformTimeMs ?? null, customerNativeId: customerMessage?.nativeId ?? null } });
+          completed: '已读取当前客户资料', next: '请社群运营确认需求和客户所在地区，再分给对应大区销售', details: { contacts: verified, candidates, customerMessages, customerText, customerMessageTimeMs: customerMessage?.platformTimeMs ?? null, customerNativeId: customerMessage?.nativeId ?? null } });
         return { handled: { state: ConversationState.CONTACT_OBTAINED, contacts: verified } };
       };
       const firstContacts=preExcluded?{handled:null,contacts:[]}:await observeContacts(scope);
@@ -544,7 +544,7 @@ export function createOrchestrator(deps) {
           await notifyBlocked({ kind: 'send_failed', accountId: scope.accountId, conversationId: scope.conversationId,
             customer: scope.nickname || row.uid, need: (turn.inboundTexts.at(-1)||'新客户进线'), contact: '暂未取得',
             completed: '消息可能已经发出，请不要手动重发', next: '请检查原对话或等待客户回复', details: { text: textResult, card: cardResult, fallback: fallbackResult, customerText: (turn.inboundTexts.at(-1)||'新客户进线') } });
-        } else if (reply.needsHuman) {
+        } else if (reply.needsHuman && reply.intent?.kind !== 'support_waiting') {
           await enqueue({ kind: 'needs_operator', accountId: scope.accountId, conversationId: scope.conversationId,
             customer: scope.nickname || row.uid, need: (turn.inboundTexts.at(-1)||'新客户进线'), contact: '暂未取得',
             completed: '已人工接管并回复，业务资料不足', next: '请人工确认客户问题', details: { reply: reply.text, customerText: (turn.inboundTexts.at(-1)||'新客户进线') } });

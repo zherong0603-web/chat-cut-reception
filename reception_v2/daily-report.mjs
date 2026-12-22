@@ -53,11 +53,11 @@ function verifiedLead(row) {
 const followUpActions = {
   support_waiting: {priority:'紧急', action:'客户反映未收到回复，请立即核对客服接待记录。'},
   unanswered: {priority:'紧急', action:'本程序未确认最后一句的回复，请先核对原会话及发送结果。'},
-  qualified: {priority:'优先', action:'已有联系方式和明确需求，请核对客户问题并安排销售跟进。'},
+  qualified: {priority:'优先', action:'已有联系方式和明确需求，请社群运营确认需求和客户所在地区，再分给对应大区销售。'},
   contact_only: {priority:'常规', action:'已有联系方式，请先查看原会话并核实业务需求。'},
 };
 
-function followUpList(db, accountId, start, end, facts) {
+export function followUpList(db, accountId, start, end, facts) {
   const customers = new Map();
   const contacts = db.prepare(`SELECT c.conversation_id,c.kind,c.source,c.verified,c.observed_at_ms,v.nickname,v.state
     FROM contacts c JOIN conversations v USING (account_id,conversation_id)
