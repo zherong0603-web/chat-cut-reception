@@ -374,3 +374,34 @@ test('neither auth_required nor a slow receipt is a stuck inbox operation',async
     fs.rmSync(dir,{recursive:true,force:true});
   }
 });
+
+test('supervised login loss retains one owner, backs off and resumes only after inbox reads',async t=>{
+  t.mock.timers.enable({apis:['setTimeout','setInterval','Date'],now:1700000000000});
+  const dir=root();
+  let opens=0, sweeps=0;
+  const daemon=createRuntime({runtimeDir:dir,accountId:'a',armed:true,initialRelease:()=>{},deps:{
+    onSupervisedRecovery:()=>assert.fail('no restart loop'),
+    launchBrowser:async()=>{if(++opens<3)throw Error('auth_required');return{};},
+    closeBrowser:async()=>{},orchestrator:{
+      sweepVisibleOverdue:async()=>{sweeps++;return {successfulRead:true};},
+      pollOnce:async()=>({successfulRead:true})
+    }
+  }});
+  try{
+    const started=daemon.start();
+    started.catch(()=>{});
+    await new Promise(r=>setImmediate(r));
+    assert.equal(readHealth(dir).running,true);
+    assert.equal(readHealth(dir).error,'auth_required');
+    assert.equal(readHealth(dir).last_successful_sidebar_read_at,null);
+    t.mock.timers.tick(5000);
+    await new Promise(r=>setImmediate(r));
+    assert.equal(opens,2);
+    assert.equal(sweeps,0);
+    t.mock.timers.tick(10000);
+    await started;
+    assert.equal(sweeps,1);
+    assert.equal(readHealth(dir).error,null);
+    assert.ok(readHealth(dir).last_successful_sidebar_read_at);
+  }finally{await daemon.stop();fs.rmSync(dir,{recursive:true,force:true});}
+});

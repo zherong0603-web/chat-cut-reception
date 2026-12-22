@@ -547,6 +547,21 @@ export async function openBrowser({ profileDir, headless = true, accountId, acco
   fs.chmodSync(profileDir, 0o700);
   const context = await chromium.launchPersistentContext(profileDir, browserLaunchOptions({chromium,headless}));
   const page = context.pages()[0] || await context.newPage();
+  // Store only a bounded event category and time, never URLs, cookies or message data.
+  let lastDenial=null, lastLoginEvent=0;
+  page.on('response', response=>{
+    if (![401,403].includes(response.status())) return;
+    if (new URL(response.url()).hostname==='sxt.xiaohongshu.com')
+      lastDenial={status:response.status(),at:Date.now()};
+  });
+  page.on('framenavigated', frame=>{
+    if (frame!==page.mainFrame() || !frame.url().startsWith('https://sxt.xiaohongshu.com/im/login')) return;
+    const now=Date.now();
+    if (now-lastLoginEvent<300000) return;
+    lastLoginEvent=now;
+    console.error(JSON.stringify({event:'login_redirect',at:new Date(now).toISOString(),
+      recentHttpStatus:lastDenial && now-lastDenial.at<30000 ? lastDenial.status : null}));
+  });
   const transport={crashed:false,closed:false};
   page.on('crash',()=>{transport.crashed=true;});page.on('close',()=>{transport.closed=true;});context.on('close',()=>{transport.closed=true;});
   const nativeRecords = [];

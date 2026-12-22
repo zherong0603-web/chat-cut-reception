@@ -114,6 +114,28 @@ export function createRuntime({runtimeDir,accountId,armed=false,pilotOne=false,d
     if (!browser) browser = await connectionStep(() => deps.launchBrowser(), 60_000, 'browser_open_timeout');
     return browser;
   }
+  // Keep the same account lock and notifier while the persistent profile reconnects.
+  async function connectAtStartup() {
+    let delay = 5000;
+    while (release) {
+      try { return await ensureBrowser(); }
+      catch (error) {
+        if (!managed() || error.message !== 'auth_required') throw error;
+        writeHealth({error:'auth_required'});
+        if (delay === 5000) console.error(JSON.stringify({event:'login_page_at_start',at:new Date().toISOString()}));
+        const pulse = setInterval(() => {
+          if (managed() && release) {
+            try { writeHealth({error:'auth_required'}); } catch { /* retry on next connection */ }
+          }
+        }, 5000);
+        try { await new Promise(resolve=>setTimeout(resolve, delay)); }
+        finally { clearInterval(pulse); }
+        if (!release || !managed()) throw Error('startup_cancelled');
+        delay = Math.min(120000, delay * 2);
+      }
+    }
+    throw Error('startup_cancelled');
+  }
   async function recoverBrowser() {
     try {
       await connectionStep(() => deps.closeBrowserTransport?.(), 8000, 'browser_close_timeout');
@@ -124,9 +146,11 @@ export function createRuntime({runtimeDir,accountId,armed=false,pilotOne=false,d
     browser = null;
     return ensureBrowser();
   }
+  let retryAt=0, retryDelay=5000;
   async function runTick(){
     if(!release)throw new Error('runtime_not_running');
     try{
+      if (retryAt && Date.now()<retryAt) return writeHealth({error:'auth_required'});
       if (browser?.isTransportHealthy?.() === false) await recoverBrowser();
       else await ensureBrowser();
       let result;
@@ -142,10 +166,19 @@ export function createRuntime({runtimeDir,accountId,armed=false,pilotOne=false,d
         }
         result = await poll();
       }
+      if (retryAt && result?.successfulRead) {
+        retryAt=0; retryDelay=5000;
+        console.error(JSON.stringify({event:'inbox_read_after_login_loss',at:new Date().toISOString()}));
+      }
       if(armed&&deps.orchestrator){lastError=result?.failed?.length?result.failed[0].error:null;const health=writeHealth({successfulRead:result?.successfulRead===true,candidates:result?.processed??null,activeUid:result?.result?.uid||null,sendState:result?.reply_window?.allowed===false?'outside_hours':result?.failed?.length?'row_failed':'idle',error:lastError,replyWindow:result?.reply_window||null});await deps.afterTick?.();return health;}
       lastError=null;return writeHealth({successfulRead:true,candidates:result.rows?.length??0,sendState:'read_only',replyWindow:result?.reply_window||null});
     }catch(error){
       if (error === publicationFailure || (error instanceof InboxRecoveryRequired && managed())) throw error;
+      if (managed() && error.message==='auth_required' && deps.recoverBrowserNavigation) {
+        if (!retryAt) console.error(JSON.stringify({event:'inbox_login_required',at:new Date().toISOString()}));
+        retryAt=Date.now()+retryDelay;
+        retryDelay=Math.min(120000,retryDelay*2);
+      }
       lastError=error.message;return writeHealth({sendState:isFatalBrowserError(error)?'browser_recovery_failed':'idle',error:error.message});}
   }
   function tick() {
@@ -175,7 +208,7 @@ export function createRuntime({runtimeDir,accountId,armed=false,pilotOne=false,d
     if(browser)return status();
     if(!release)release=acquireRuntimeLock(runtimeDir);startedAt=new Date().toISOString();
     try{
-      await ensureBrowser();if(!armed){try{const sidebar=await deps.readSidebar();writeHealth({successfulRead:true,candidates:sidebar.rows?.length??0,sendState:'read_only'});}catch(error){lastError=error.message;writeHealth({error:error.message,sendState:'read_only'});}}else if(deps.orchestrator){lastSweep=await deps.orchestrator.sweepVisibleOverdue(pilotOne?{maxRows:1,contactScan:false,processToday:true}:{processToday:true});
+      await connectAtStartup();if(!armed){try{const sidebar=await deps.readSidebar();writeHealth({successfulRead:true,candidates:sidebar.rows?.length??0,sendState:'read_only'});}catch(error){lastError=error.message;writeHealth({error:error.message,sendState:'read_only'});}}else if(deps.orchestrator){lastSweep=await deps.orchestrator.sweepVisibleOverdue(pilotOne?{maxRows:1,contactScan:false,processToday:true}:{processToday:true});
         try { writeHealth({successfulRead:lastSweep?.successfulRead===true,candidates:lastSweep?.processed??0,activeUid:lastSweep?.results?.[0]?.uid||null,sendState:lastSweep?.reply_window?.allowed===false?'outside_hours':'armed',error:lastSweep?.failed?.[0]?.error||null,replyWindow:lastSweep?.reply_window||null}); }
         catch (error) {
           // Permanent denial on startup must not cause a restart loop.
