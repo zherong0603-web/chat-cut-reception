@@ -189,7 +189,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             label.font = .systemFont(ofSize: size, weight: weight)
             label.textColor = color ?? ink
             label.maximumNumberOfLines = 0
-            let height = ceil(label.sizeThatFits(NSSize(width: bodyWidth, height: 10000)).height)
+            let height = ceil(label.sizeThatFits(NSSize(width: bodyWidth, height: CGFloat.greatestFiniteMagnitude)).height)
+            label.isSelectable = true
             label.frame = NSRect(x: 0, y: cursor, width: bodyWidth, height: max(18, height))
             document.addSubview(label)
             cursor += max(18, height) + gap
@@ -226,7 +227,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         } else {
             cursor += 12
         }
-        for line in presentation.lines {
+        for line in (expandedRecord ? presentation.lines[...] : presentation.lines.suffix(4)) {
             if line.isReceipt {
                 text(line.caption + "  " + line.text, size: 12, color: secondary, gap: 18)
             } else {
@@ -237,14 +238,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         cursor += 2
         text("已完成：" + presentation.completed, size: 13, gap: 6)
         text("下一步：" + presentation.next, size: 13, weight: .medium, gap: 0)
-        if expandedRecord {
-            cursor += 22
-            text("记录说明", size: 12, weight: .semibold, color: secondary)
-            text("消息与名片仅按本程序保存的平台确认记录展示。缺少时间或发送记录时保留缺失说明。", size: 12, color: secondary)
-            if let details = card["details"], let data = try? JSONSerialization.data(withJSONObject: details, options: [.prettyPrinted, .sortedKeys]), let detailText = String(data: data, encoding: .utf8) {
-                text(detailText, size: 11, color: secondary, gap: 0)
-            }
-        }
         let documentHeight = ceil(cursor)
         document.frame.size.height = documentHeight
         let screen = NSScreen.main?.visibleFrame ?? NSRect(x: 0, y: 0, width: 1440, height: 900)
@@ -294,14 +287,25 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         content.addSubview(scroll)
         scroll.contentView.scroll(to: .zero)
         let footerY = size.height - 52
-        let history = button(expandedRecord ? "收起记录" : "查看完整记录", action: #selector(showFullRecord(_:)), frame: NSRect(x: padding - 6, y: footerY, width: 116, height: 32))
+        let history = button(expandedRecord ? "收起记录" : "查看完整对话", action: #selector(showFullRecord(_:)), frame: NSRect(x: padding - 6, y: footerY, width: 116, height: 32))
         history.identifier = NSUserInterfaceItemIdentifier("full-record")
+        if let uid = card["conversationId"] as? String, uid.range(of: "^[0-9a-f]{24}$", options: .regularExpression) != nil {
+            let copy = button("复制客户ID", action: #selector(copyCustomerID(_:)), frame: NSRect(x: padding + 115, y: footerY, width: 108, height: 32))
+            copy.identifier = NSUserInterfaceItemIdentifier(uid)
+            copy.toolTip = "在对应账号的私信通搜索框粘贴此 ID"
+        }
         let ack = button("知道了", action: #selector(acknowledge(_:)), frame: NSRect(x: width - padding - 96, y: footerY, width: 96, height: 32))
         ack.identifier = NSUserInterfaceItemIdentifier(card["noticeId"] as? String ?? "")
         ack.wantsLayer = true
         ack.layer?.backgroundColor = NSColor(calibratedWhite: 0.94, alpha: 1).cgColor
         ack.layer?.cornerRadius = 7
         return panel
+    }
+
+    @objc private func copyCustomerID(_ sender: NSButton) {
+        guard let uid = sender.identifier?.rawValue else { return }
+        NSPasteboard.general.clearContents()
+        if NSPasteboard.general.setString(uid, forType: .string) { sender.title = "已复制" }
     }
 
     @objc private func showFullRecord(_ sender: NSButton) {

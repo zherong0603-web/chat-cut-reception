@@ -40,7 +40,7 @@ struct NotifierNativeTest {
         }
         let close = control("关闭 ×", in: card)
         let ack = control("知道了", in: card)
-        let history = control("查看完整记录", in: card)
+        let history = control("查看完整对话", in: card)
         precondition(card.frame.height < 420, "short conversation must not leave a fixed tall blank panel")
         let scroll = content.subviews.compactMap({ $0 as? NSScrollView }).first!
         func checkAccountHeader(_ name: String, in panel: NSPanel) {
