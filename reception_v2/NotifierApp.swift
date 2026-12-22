@@ -222,6 +222,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         document.addSubview(status)
         cursor += max(nameHeight, statusHeight) + 5
         text(presentation.openedAt.replacingOccurrences(of: "（北京时间）", with: " · 北京时间"), size: 12, color: secondary, gap: 8)
+        if expandedRecord, let uid = card["conversationId"] as? String, Self.chatURL(uid) != nil {
+            text("客户 ID  " + uid, size: 12, color: secondary)
+        }
         if let status = presentation.latestReplyStatus {
             text("最后一句 · " + status, size: 13, weight: .semibold, gap: 14)
         } else {
@@ -290,9 +293,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         let history = button(expandedRecord ? "收起记录" : "查看完整对话", action: #selector(showFullRecord(_:)), frame: NSRect(x: padding - 6, y: footerY, width: 116, height: 32))
         history.identifier = NSUserInterfaceItemIdentifier("full-record")
         if let uid = card["conversationId"] as? String, uid.range(of: "^[0-9a-f]{24}$", options: .regularExpression) != nil {
-            let copy = button("复制客户ID", action: #selector(copyCustomerID(_:)), frame: NSRect(x: padding + 115, y: footerY, width: 108, height: 32))
-            copy.identifier = NSUserInterfaceItemIdentifier(uid)
-            copy.toolTip = "在对应账号的私信通搜索框粘贴此 ID"
+            let chat = button("打开私信通", action: #selector(openCustomerChat(_:)), frame: NSRect(x: padding + 115, y: footerY, width: 108, height: 32))
+            chat.identifier = NSUserInterfaceItemIdentifier(uid)
+            chat.toolTip = "请确认网页已登录「" + presentation.accountName + "」，核对客户后再回复"
         }
         let ack = button("知道了", action: #selector(acknowledge(_:)), frame: NSRect(x: width - padding - 96, y: footerY, width: 96, height: 32))
         ack.identifier = NSUserInterfaceItemIdentifier(card["noticeId"] as? String ?? "")
@@ -302,10 +305,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         return panel
     }
 
-    @objc private func copyCustomerID(_ sender: NSButton) {
-        guard let uid = sender.identifier?.rawValue else { return }
-        NSPasteboard.general.clearContents()
-        if NSPasteboard.general.setString(uid, forType: .string) { sender.title = "已复制" }
+    static func chatURL(_ uid: String) -> URL? {
+        guard uid.utf8.count == 24, uid.allSatisfy({ $0.isASCII && $0.isHexDigit }) else { return nil }
+        return URL(string: "https://sxt.xiaohongshu.com/im/multiCustomerService?cUserId=" + uid)
+    }
+
+    @objc private func openCustomerChat(_ sender: NSButton) {
+        guard let uid = sender.identifier?.rawValue, let url = Self.chatURL(uid) else { return }
+        NSWorkspace.shared.open(url)
     }
 
     @objc private func showFullRecord(_ sender: NSButton) {

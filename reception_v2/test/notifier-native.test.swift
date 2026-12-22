@@ -10,7 +10,7 @@ struct NotifierNativeTest {
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
         let file = directory.appendingPathComponent("reception-v2-notification-queue.json")
         let original: [[String: Any]] = [
-            ["noticeId": "native-a", "kind": "ready_to_follow", "accountName": "测试品牌（甲）海外仓", "fields": ["客户": "测试客户", "联系方式": "已添加企微", "下一步": "销售联系客户"], "details": ["customerText": "我要美国仓报价"]],
+            ["noticeId": "native-a", "conversationId": String(repeating: "a", count: 24), "kind": "ready_to_follow", "accountName": "测试品牌（甲）海外仓", "fields": ["客户": "测试客户", "联系方式": "已添加企微", "下一步": "销售联系客户"], "details": ["customerText": "我要美国仓报价"]],
             ["noticeId": "native-b", "kind": "ready_to_follow"]
         ]
         let originalData = try JSONSerialization.data(withJSONObject: original)
@@ -40,6 +40,9 @@ struct NotifierNativeTest {
         }
         let close = control("关闭 ×", in: card)
         let ack = control("知道了", in: card)
+        let chat = control("打开私信通", in: card)
+        precondition(AppDelegate.chatURL(chat.identifier!.rawValue)?.absoluteString == "https://sxt.xiaohongshu.com/im/multiCustomerService?cUserId=aaaaaaaaaaaaaaaaaaaaaaaa")
+        precondition(AppDelegate.chatURL("aaaaaaaaaaaaaaaaaaaaaa&x") == nil)
         let history = control("查看完整对话", in: card)
         precondition(card.frame.height < 420, "short conversation must not leave a fixed tall blank panel")
         let scroll = content.subviews.compactMap({ $0 as? NSScrollView }).first!
