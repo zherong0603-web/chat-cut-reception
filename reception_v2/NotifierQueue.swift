@@ -157,7 +157,7 @@ struct ReceptionHealthAlert {
     var readKey: String { lastRead.map { String($0.timeIntervalSince1970) } ?? "none" }
 }
 
-private func healthAccount(_ runtimeName: String?) -> (name: String, launcher: String?) {
+func healthAccount(_ runtimeName: String?) -> (name: String, launcher: String?) {
     switch runtimeName {
     case ".runtime": return ("运去哪海外仓", "重新登录小红书.command")
     case ".runtime-yqn": return ("运去哪（YQN）海外仓", "登录运去哪YQN海外仓.command")

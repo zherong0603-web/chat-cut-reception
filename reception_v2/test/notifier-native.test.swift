@@ -17,12 +17,16 @@ struct NotifierNativeTest {
         try originalData.write(to: file)
         let delegate = AppDelegate()
         let alert = receptionHealthAlert(["armed": true, "error": "auth_required"], runtimeName: ".runtime-yqn")!
-        let healthPanel = delegate.makeHealthPanel(alert)
+        let healthDelegate = AppDelegate(runtime: directory.appendingPathComponent(".runtime-yqn"))
+        let healthPanel = healthDelegate.makeHealthPanel(alert)
+        let other = healthDelegate.makeHealthPanel(receptionHealthAlert(["armed":true,"error":"auth_required"],runtimeName:".runtime")!)
+        precondition(!other.contentView!.subviews.contains { ($0 as? NSButton)?.title == "立即扫码" })
         precondition(!healthPanel.isVisible && !healthPanel.canBecomeKey && !healthPanel.canBecomeMain)
         precondition(healthPanel.contentView?.subviews.contains { ($0 as? NSButton)?.title == "知道了" } == true)
         let healthLabels = healthPanel.contentView!.subviews.compactMap { $0 as? NSTextField }
         precondition(healthLabels.contains { $0.stringValue == "小红书账号  运去哪（YQN）海外仓" })
-        precondition(healthLabels.contains { $0.stringValue.contains("登录运去哪YQN海外仓.command") })
+        precondition(healthPanel.contentView?.subviews.contains { ($0 as? NSButton)?.title == "立即扫码" } == true)
+        precondition(!healthLabels.contains { $0.stringValue.contains(".command") })
         for field in healthLabels {
             precondition(field.frame.height >= field.sizeThatFits(NSSize(width: field.frame.width, height: 10000)).height)
             precondition(healthLabels.allSatisfy { $0 === field || !$0.frame.intersects(field.frame) })

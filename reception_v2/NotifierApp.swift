@@ -27,7 +27,11 @@ private final class CardButton: NSButton {
 
 @MainActor
 final class AppDelegate: NSObject, NSApplicationDelegate {
-    private let runtime = runtimeDirectory()
+    private let runtime: URL
+    init(runtime: URL = runtimeDirectory()) {
+        self.runtime = runtime
+        super.init()
+    }
     var panel: CardPanel?
     private var timer: Timer?
     private let notifierLaunch = Date()
@@ -44,6 +48,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         dismissedIds = loadDismissedNotices(from: runtime.appendingPathComponent("reception-v2-dismissed-notices.json"))
         pendingAcknowledgements = loadPendingAcknowledgements(from: ackRequestURL)
         NSApp.setActivationPolicy(.accessory)
+        if CommandLine.arguments.contains("--scan-only") { showLoginPanel(); return }
         if let output = ProcessInfo.processInfo.environment["RECEPTION_POPUP_PREVIEW"] {
             guard let card = cards().first(where: {
                 guard let id = ProcessInfo.processInfo.environment["RECEPTION_POPUP_NOTICE_ID"] else { return true }
@@ -92,6 +97,111 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             pendingAcknowledgements.insert(id)
             return true
         } catch { return false }
+    }
+
+    private var scanSlot: String? {
+        [".runtime":"main", ".runtime-yqn":"yqn", ".runtime-yunquna":"yunquna"][runtime.lastPathComponent]
+    }
+
+    @objc private func showScan(_ sender: NSButton) {
+        guard scanSlot != nil else { return }
+        let viewer = Process()
+        viewer.executableURL = URL(fileURLWithPath: CommandLine.arguments[0])
+        viewer.arguments = ["--runtime", runtime.path, "--scan-only"]
+        do {
+            try viewer.run()
+            healthPanel?.orderOut(nil)
+            healthPanel = nil
+        } catch { sender.title = "重试扫码" }
+    }
+
+    private var scanImage = NSImageView()
+    private var scanMessage = NSTextField(labelWithString: "")
+    private var scanStart = Date()
+    private var scanTask: Process?
+    private var retry = CardButton()
+    private func showLoginPanel() {
+        guard scanSlot != nil else { NSApp.terminate(nil); return }
+        let name = healthAccount(runtime.lastPathComponent).name
+        let alert = ReceptionHealthAlert(accountName: name, kind: "scan", title: "扫码恢复私信接待", action: "", lastRead: nil)
+        let window = makeHealthPanel(alert)
+        healthPanel = window
+        window.setFrame(NSRect(x: window.frame.minX, y: window.frame.maxY-388, width: 430, height: 388), display: false)
+        let view = NSView(frame: NSRect(x: 0,y: 0,width: 430,height: 388))
+        window.contentView = view
+        let heading = NSTextField(labelWithString: name)
+        heading.font = .boldSystemFont(ofSize: 17)
+        heading.frame = NSRect(x: 20,y: 345,width: 310,height: 25)
+        let close = CardButton(title: "关闭 ×",target: self,action: #selector(endScanView))
+        close.frame = NSRect(x: 330,y: 343,width: 84,height: 30)
+        scanImage.frame = NSRect(x: 95,y: 91,width: 240,height: 240)
+        scanImage.imageScaling = .scaleProportionallyUpOrDown
+        scanMessage.frame = NSRect(x: 10,y: 50,width: 410,height: 30)
+        scanMessage.alignment = .center
+        retry = CardButton(title: "重新获取二维码", target: self, action: #selector(startScan))
+        retry.frame = NSRect(x: 125,y: 12,width: 180,height: 32)
+        for item in [heading,close,scanImage,scanMessage,retry] as [NSView] { view.addSubview(item) }
+        window.orderFrontRegardless()
+        startScan()
+        timer = Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { [weak self] _ in
+            Task { @MainActor in self?.updateScan(name) }
+        }
+    }
+
+    @objc private func endScanView() { NSApp.terminate(nil) }
+
+    @objc private func startScan() {
+        guard let slot = scanSlot, scanTask?.isRunning != true else { return }
+        scanStart = Date()
+        retry.isHidden = true
+        scanMessage.stringValue = "正在获取二维码…"
+        let task = Process()
+        let root = runtime.deletingLastPathComponent()
+        task.currentDirectoryURL = root
+        task.executableURL = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".cache/codex-runtimes/codex-primary-runtime/dependencies/node/bin/node")
+        task.arguments = [root.appendingPathComponent("reception_v2/scan-login.mjs").path,slot]
+        task.standardOutput = FileHandle.nullDevice
+        scanTask = task
+        do { try task.run() } catch { scanMessage.stringValue = "无法获取二维码，请重试"; retry.isHidden = false }
+    }
+
+    private func updateScan(_ name: String) {
+        let folder = runtime.appendingPathComponent("login-qr")
+        scanImage.image = nil
+        let age = Date().timeIntervalSince(scanStart)
+        let formatter = ISO8601DateFormatter()
+        formatter.formatOptions = [.withInternetDateTime,.withFractionalSeconds]
+        if let bytes = try? Data(contentsOf: folder.appendingPathComponent("status.json")),
+           let state = try? JSONSerialization.jsonObject(with: bytes) as? [String:Any],
+           state["name"] as? String == name,
+           let at = formatter.date(from: state["at"] as? String ?? ""),
+           Date().timeIntervalSince(at) < 900, at <= Date() {
+            let phase = state["phase"] as? String
+            if (phase == "recovered" || phase == "read_only_recovered") && at >= scanStart {
+                endScanView(); return
+            }
+            if phase == "not_required" && at >= scanStart {
+                scanMessage.stringValue = "当前无需扫码，正在复核接待状态"
+                retry.isHidden = true
+                if Date().timeIntervalSince(at) > 5 { endScanView() }
+                return
+            }
+            if let lock = try? Data(contentsOf: folder.appendingPathComponent("reception-v2.lock")),
+               let owner = try? JSONSerialization.jsonObject(with: lock) as? [String:Any],
+               let pid = state["pid"] as? Int32, pid > 0, owner["pid"] as? Int32 == pid, kill(pid,0) == 0 {
+                if phase == "waiting", let data = try? Data(contentsOf: folder.appendingPathComponent("scan.png")), let image = NSImage(data:data) {
+                    scanImage.image = image
+                    scanMessage.stringValue = "用小红书 App 扫码，手机上点确认。过期自动换码"
+                    retry.isHidden = true
+                    return
+                }
+                if ["preparing","refreshing","verifying"].contains(phase ?? "") {
+                    scanMessage.stringValue = phase == "verifying" ? "正在确认私信能否正常读取…" : "正在更新二维码…"
+                    return
+                }
+            }
+        }
+        if age > 12 { scanMessage.stringValue = "还没确认恢复，请重新获取二维码"; retry.isHidden = false }
     }
 
     private func refreshHealthAlert() {
@@ -143,6 +253,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         let lastRead = alert.lastRead.map(time.string(from:)) ?? "暂无记录"
         let message = NSTextField(wrappingLabelWithString: "最后成功读取  " + lastRead + "\n" + alert.action)
         message.frame = NSRect(x: 18, y: 56, width: 394, height: 61)
+        if alert.kind == "auth_required", scanSlot != nil, healthAccount(runtime.lastPathComponent).name == alert.accountName {
+            message.stringValue = "最后成功读取  " + lastRead + "\n点下方按钮，用这个账号的小红书 App 扫码确认。"
+            let scan = CardButton(title: "立即扫码",target: self,action: #selector(showScan(_:)))
+            scan.bezelStyle = .rounded
+            scan.bezelColor = .systemBlue
+            scan.frame = NSRect(x: 16,y: 15,width: 140,height: 29)
+            content.addSubview(scan)
+        }
         content.addSubview(message)
         let close = CardButton(title: "知道了", target: self, action: #selector(dismissHealthAlert(_:)))
         close.frame = NSRect(x: 315, y: 15, width: 97, height: 29)
