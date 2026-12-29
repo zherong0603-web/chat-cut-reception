@@ -409,7 +409,12 @@ test('combined digest includes each person, each account and all three periods e
   assert.equal(sections[0].split('\n').filter(x=>x.startsWith('| 甲 |')).length,1);
   for(const s of ['19:00:07.000','19:00:15.000','2.234 秒','3.100 秒','距开口 4.500 秒','07:30:11.500'])assert.ok(markdown.includes(s),s);
   assert.equal(sections[1].split('本地无记录').length-1,3);
-  assert.doesNotMatch(markdown,/hidden/);
+  assert.doesNotMatch(markdown,/hidden|不适用|未核实/);
+  assert.match(markdown,/无进线时间，无法计时/);
+  assert.match(markdown,/未确认回复发出/);
+  const missing=structuredClone(a);
+  delete missing.timeline[0].rows[0].first;
+  assert.match(renderShiftTables([['甲',missing]],'2026-12-14').markdown,/未确认首回发出/);
   const bad=renderShiftTables([['甲',b],['乙',null],['丙',{...c,report_date:'2026-12-13'}]],'2026-12-14');
   assert.ok(bad.checks.every(r=>!r.ok));
   assert.doesNotMatch(bad.markdown,/21:22:20|07:30:11|本地无记录/);

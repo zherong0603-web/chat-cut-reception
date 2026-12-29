@@ -227,41 +227,41 @@ export function renderShiftTables(accounts, date) {
         allOpened===stats.openings?.all_window_customers &&
         added===stats.leads?.wecom_added_customers;
       checks.push({name,label,people:groups.size,entries:counted,opened,allOpened,added,ok});
-      if(!people.length) line([name,ok?'本地无记录':'未核齐','无记录','不适用','不适用','无记录','不适用','无记录']);
+      if(!people.length) line([name,ok?'本地无记录':'未核齐','无记录','无进线记录','无发卡记录','无记录','无开口记录','无记录']);
       for(const group of people) {
         const entry=group.find(r=>time(r.entry));
         const questions=group.filter(r=>time(r.opened));
         const observed=group.find(r=>time(r.wecomObserved)||r.wecomObserved==='此前已显示');
         const openingCard=questions.find(r=>elapsed(r.openingCard))?.openingCard;
         const clockList=Array.isArray(entry?.entryTimes)?entry.entryTimes.filter(time):[];
-        const card=elapsed(entry?.card)??(openingCard?'距开口 '+elapsed(openingCard):'无确认记录');
+        const card=elapsed(entry?.card)??(openingCard?'距开口 '+elapsed(openingCard):'未确认发卡');
         line([name,String(group[0].number).padStart(2,'0'),
           clockList.length>1?clockList.join('、'):entry?.entry??'无记录',
-          entry?elapsed(entry.first)??'未核实':'不适用',card,
+          entry?elapsed(entry.first)??'未确认首回发出':'无进线时间，无法计时',card,
           questions.map(r=>r.opened).join('、')||'无记录',
-          questions.map(r=>elapsed(r.reply)??'未核实').join('、')||'不适用',
+          questions.map(r=>elapsed(r.reply)??'未确认回复发出').join('、')||'无开口记录',
           observed?.wecomObserved??'无记录']);
       }
-      if(!ok&&people.length)line([name,'未核齐','需复核','不适用','不适用','需复核','不适用','需复核']);
+      if(!ok&&people.length)line([name,'未核齐','需复核','需复核','需复核','需复核','需复核','需复核']);
     }
     lines.push('');
   }
-  lines.push('本地记录无法证明平台总量。未核实不代表没回。没有进线时间的客户不计入新进线人数。');
+  lines.push('本地记录无法证明平台总量。未确认发出表示没有找到平台发送成功的凭据。没有进线时间的客户不计入新进线人数。');
   return {markdown:lines.join('\n')+'\n',checks};
 }
 
 function renderTimeline(report) {
   if(!report.timeline) return [];
-  const stamp=x=>x?`${x.at}（${(x.elapsedMs/1000).toFixed(3)} 秒）`:'未核实';
+  const stamp=(x,missing='未确认回复发出')=>x?`${x.at}（${(x.elapsedMs/1000).toFixed(3)} 秒）`:missing;
   const lines=[`## ${report.account_name}逐客时间表（北京时间）`,'',
-    '同一编号代表同一个人。首条文字和企微卡从进线算，回答从开口算。已加企微是首次查到的时间，实际添加时间未知。跨段回复随原消息展示。只列本班有即时发送凭据的记录，事后核实另列。未核实不等于没回。',''];
+    '同一编号代表同一个人。首条文字和企微卡从进线算，回答从开口算。已加企微是首次查到的时间，实际添加时间未知。跨段回复随原消息展示。只列本班有即时发送凭据的记录，事后核实另列。未确认发出表示没有找到平台发送成功的凭据。',''];
   for(const {label,rows} of report.timeline) {
     lines.push('### '+label,'');
     if(!rows.length){lines.push('本地没有记录，无法核实平台总量。','');continue;}
     lines.push('| 编号 | 进线 | 首条文字 | 企微卡 | 客户开口 | 开口后回复 | 发现已加企微 |',
       '|---|---|---|---|---|---|---|');
-    for(const r of rows) lines.push('| '+[r.number,r.entry??'本段无记录',r.entry?stamp(r.first):'不适用',
-      r.entry?stamp(r.card):r.openingCard?'距开口 '+stamp(r.openingCard):'无记录',r.opened??'无记录',r.opened?stamp(r.reply):'不适用',r.wecomObserved??'无记录'].join(' | ')+' |');
+    for(const r of rows) lines.push('| '+[r.number,r.entry??'本段无记录',r.entry?stamp(r.first,'未确认首回发出'):'无进线时间，无法计时',
+      r.entry?stamp(r.card,'未确认发卡'):r.openingCard?'距开口 '+stamp(r.openingCard):'无记录',r.opened??'无记录',r.opened?stamp(r.reply):'无开口记录',r.wecomObserved??'无记录'].join(' | ')+' |');
     lines.push('');
   }
   return lines;

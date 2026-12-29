@@ -12,19 +12,33 @@ function shanghaiParts(nowMs=Date.now()){
   return {year:values.year,month:values.month,day:values.day,hour:Number(values.hour),minute:Number(values.minute),second:Number(values.second)};
 }
 
-export function replyWindowState(nowMs=Date.now(),{overrideDates=[]}={}){
+// A local relief shift may start only during the daytime gap. Its end is
+// always the next standard close, never a caller-supplied duration.
+export function validReliefStart(ms) {
+  if(!Number.isSafeInteger(ms) || ms<=0 || ms>8640000000000000-dayMs) return false;
+  const seconds=((ms+8*3600000)%dayMs)/1000;
+  return seconds>=morningEnd && seconds<eveningStart;
+}
+
+export function replyWindowState(nowMs=Date.now(),{overrideDates=[],extraStartMs}={}){
   const p=shanghaiParts(nowMs),localDate=`${p.year}-${p.month}-${p.day}`;
   const pad=n=>String(n).padStart(2,'0');
   const localTime=`${pad(p.hour)}:${pad(p.minute)}:${pad(p.second)}`;
   const seconds=p.hour*3600+p.minute*60+p.second;
+  if(validReliefStart(extraStartMs) && nowMs>=extraStartMs){
+    const start=new Date(extraStartMs+8*3600000).toISOString();
+    const end=Date.parse(start.slice(0,10)+'T09:00:00+08:00')+dayMs;
+    if(nowMs<end) return {allowed:true,timezone:REPLY_TIME_ZONE,localDate,localTime,
+      reason:'relief_shift',extraStartMs,extraDate:start.slice(0,10),extraTime:start.slice(11,19)};
+  }
   const override=overrideDates.includes(localDate);
   // Preserve the one-off full-day override's original cutoff.
   const allowed = override ? seconds < 24 * 3600 - 30 : inNightShift(seconds);
   return {allowed,timezone:REPLY_TIME_ZONE,localDate,localTime,reason:override?(allowed?'date_override':'cutoff'):allowed?'open':'closed',...(override?{allDay:true,overrideDate:localDate}:{})};
 }
 
-export function createReplySchedule({now=Date.now,overrideDates=[]}={}){
-  return Object.freeze({isAllowed:()=>replyWindowState(now(),{overrideDates}).allowed,state:()=>replyWindowState(now(),{overrideDates})});
+export function createReplySchedule({now=Date.now,overrideDates=[],extraStartMs}={}){
+  return Object.freeze({isAllowed:()=>replyWindowState(now(),{overrideDates,extraStartMs}).allowed,state:()=>replyWindowState(now(),{overrideDates,extraStartMs})});
 }
 
 function inNightShift(seconds) {
@@ -41,10 +55,19 @@ function clockSeconds(value){
 
 // A date-only label is a candidate for reading the native timestamp, never
 // enough to authorize a takeover or submission on its own.
-export function sidebarTimeInReplyWindow(value, currentLocalTime = null, { localDate, allDay } = {}) {
+export function sidebarTimeInReplyWindow(value, currentLocalTime = null, { localDate, allDay, extraDate, extraTime } = {}) {
   const seconds = clockSeconds(value);
   if (currentLocalTime === null) return inNightShift(seconds);
   const current = clockSeconds(currentLocalTime);
+  if (extraDate && extraTime && current!==null) {
+    const start=clockSeconds(extraTime);
+    // A minute label covers up to 59 more seconds. Native timestamps still
+    // determine eligibility before takeover and again before submission.
+    const reachesStart = seconds!==null && seconds+(/^\d{2}:\d{2}$/.test(String(value).trim())?59:0)>=start;
+    if(localDate===extraDate) return reachesStart && seconds<=current;
+    if(seconds!==null) return reachesStart || seconds<=current;
+    // Date-only labels are still checked against yesterday below.
+  }
   if (allDay) return seconds !== null && current !== null && seconds <= current;
   if (!inNightShift(current)) return false;
   if (seconds !== null) {
@@ -64,6 +87,7 @@ export function replyWindowStartMs(nowMs = Date.now(), options = {}) {
   const current = replyWindowState(nowMs, options);
   if (!current.allowed) return null;
   const midnight = Date.parse(current.localDate + 'T00:00:00+08:00');
+  if (current.extraStartMs) return current.extraStartMs;
   if (current.allDay) return midnight;
   const startToday = midnight + eveningStart * 1000;
   return nowMs < startToday ? startToday - dayMs : startToday;
@@ -79,7 +103,7 @@ export function assertReplySourceWindow(replySchedule,platformTimeMs,nowMs=Date.
   if(!replySchedule)return;
   if(replySchedule.isAllowed()!==true){const error=new Error('outside_reply_hours');error.code='outside_reply_hours';throw error;}
   const window=replySchedule.state?.()||{};
-  if(!platformTimeInReplyWindow(platformTimeMs,nowMs,{overrideDates:window.allDay===true?[window.overrideDate]:[]})){
+  if(!platformTimeInReplyWindow(platformTimeMs,nowMs,{extraStartMs:window.extraStartMs,overrideDates:window.allDay===true?[window.overrideDate]:[]})){
     const error=new Error('outside_reply_hours: outside_inbound_reply_window');error.code='outside_reply_hours';throw error;
   }
 }

@@ -74,3 +74,46 @@ test('Shanghai midnight and year rollover preserve the exact prior 18:00 opening
   }
   assert.equal(platformTimeInReplyWindow(start, at('2027-01-01T09:00:00+08:00')), false);
 });
+
+test('single daytime relief extends only this shift, including source and send guards',async()=>{
+ const {createReplySchedule,assertReplySourceWindow}=await import('../reply-schedule.mjs');
+ const extraStartMs=at('2026-12-29T09:47:56+08:00'), options={extraStartMs};
+ const end=at('2026-12-30T09:00:00+08:00');
+ assert.equal(replyWindowState(extraStartMs-1,options).allowed,false);
+ for(const now of [extraStartMs,at('2026-12-29T17:59:59+08:00'),at('2026-12-29T18:00:00+08:00'),at('2026-12-29T23:59:59+08:00'),end-1]){
+   const schedule=createReplySchedule({now:()=>now,...options});
+   assert.equal(schedule.isAllowed(),true);
+   assert.equal(replyWindowStartMs(now,options),extraStartMs);
+   assert.throws(()=>assertReplySourceWindow(schedule,extraStartMs-1,now),/outside_reply_hours/);
+   assert.throws(()=>assertReplySourceWindow(schedule,now+1,now),/outside_reply_hours/);
+   assert.doesNotThrow(()=>assertReplySourceWindow(schedule,extraStartMs,now));
+   const w=schedule.state();
+   assert.equal(sidebarTimeInReplyWindow('09:47',w.localTime,w),true);
+   assert.equal(sidebarTimeInReplyWindow('09:46',w.localTime,w),false);
+   assert.equal(sidebarTimeInReplyWindow('09:47:56',w.localTime,w),true);
+   assert.equal(sidebarTimeInReplyWindow('09:47:55',w.localTime,w),false);
+   assert.equal(sidebarTimeInReplyWindow('昨天',w.localTime,w),now===end-1);
+ }
+ assert.equal(replyWindowState(end,options).allowed,false);
+ assert.equal(replyWindowState(end+3600000,options).allowed,false);
+ assert.equal(replyWindowStartMs(end+9*3600000,options),end+9*3600000);
+ assert.equal(replyWindowState(extraStartMs).allowed,false);
+});
+
+test('only the matching local account may extend a daytime start',async t=>{
+ const {readReliefStart}=await import('../relief-shift.mjs');
+ const fs=await import('node:fs');
+ const os=await import('node:os');
+ const runtimeDir=fs.mkdtempSync(os.tmpdir()+'/relief-');
+ t.after(()=>fs.rmSync(runtimeDir,{recursive:true,force:true}));
+ const file=runtimeDir+'/reception-v2-relief.json',accountId='sample';
+ const read=()=>readReliefStart({runtimeDir,accountId});
+ assert.equal(read(),undefined);
+ const startMs=at('2026-12-29T09:47:56+08:00');
+ for(const config of [{accountId:'wrong',startMs},{accountId,startMs:startMs-3600000},{accountId,startMs:startMs+9*3600000},{accountId,startMs:null},{accountId,startMs}]){
+   fs.writeFileSync(file,JSON.stringify(config),{mode:0o600});
+   assert.equal(read(),config.accountId===accountId&&config.startMs===startMs?startMs:undefined);
+ }
+ fs.chmodSync(file,0o644);
+ assert.equal(read(),undefined);
+});

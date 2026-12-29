@@ -1072,3 +1072,16 @@ for (const preview of ['不要再联系','日本做吗','对方通过广告进�
       preview==='对方通过广告进入私信' ? ['text-send','card-send'] : []);
   });
 }
+
+test('relief shift handles daytime demand but never takes over a stale platform message',async()=>{
+ const start=Date.parse('2026-12-29T09:47:56+08:00'), now=start+120000;
+ for (const when of [start-1,start+30000]){
+   const f=fixture({sourceTimeMs:when,rows:[{uid:u1,nickname:'卖家',needsReply:true,preview:'美国仓报价',time:'09:48:26'}]});
+   const o=createOrchestrator({...f.orchestrator.deps,now:()=>now,replySchedule:createReplySchedule({now:()=>now,extraStartMs:start})});
+   try {
+     await o.pollOnce();
+     assert.equal(f.store.listTurns(accountId,u1).length,when<start?0:1);
+     if(when<start)assert.equal(f.state.calls.length,0);
+   } finally {f.store.close();fs.rmSync(f.dir,{recursive:true,force:true});}
+ }
+});

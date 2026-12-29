@@ -9,6 +9,7 @@ import { importLegacyUnknowns } from './legacy-blocklist.mjs';
 import { createSender } from './sender.mjs';
 import { createOrchestrator } from './orchestrator.mjs';
 import { composeReply, validateFacts } from './responder.mjs';
+import { readReliefStart } from './relief-shift.mjs';
 import { createReplySchedule } from './reply-schedule.mjs';
 import { readSidebar } from './sidebar.mjs';
 import { readConversation } from './scope.mjs';
@@ -47,7 +48,7 @@ async function stopNotifier() {
 }
 
 const account=loadAccountConfig({cwd:process.cwd(),env:process.env});
-const replySchedule=createReplySchedule({overrideDates:['2026-11-02']});
+const replySchedule=createReplySchedule({overrideDates:['2026-11-02'],extraStartMs:readReliefStart(account)});
 const runtime=account.runtimeDir,ACCOUNT_ID=account.accountId,ACCOUNT_NAME=account.accountName;
 const args=process.argv.slice(2),command=args[0]||'status';
 if (['run', 'login', 'stop'].includes(command)) assertAccountIsolation(account);

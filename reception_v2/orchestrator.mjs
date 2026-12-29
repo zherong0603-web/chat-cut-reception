@@ -86,7 +86,10 @@ export function createOrchestrator(deps) {
   const startedAt = clock();
   let lastPollStartedAt = null;
   const replyWindow=()=>deps.replySchedule?.state?.()||{allowed:true,timezone:'Asia/Shanghai',localDate:null,localTime:null,reason:'unrestricted'};
-  const sourceWindowOptions=()=>({overrideDates:replyWindow().allDay===true?[replyWindow().overrideDate]:[]});
+  const sourceWindowOptions=()=>{
+    const window=replyWindow();
+    return {extraStartMs:window.extraStartMs,overrideDates:window.allDay===true?[window.overrideDate]:[]};
+  };
   const sourceTimeEligible=platformTimeMs=>!deps.replySchedule||platformTimeInReplyWindow(platformTimeMs,clock(),sourceWindowOptions());
   const sourceWindowStart=()=>deps.replySchedule?replyWindowStartMs(clock(),sourceWindowOptions()):null;
   const sourceMessages=scope=>activeInboundMessages(scope).filter(message=>!deps.replySchedule||sourceTimeEligible(message.platformTimeMs)&&(message.isCustomerText===true||/有用户(?:已)?进入会话|对方通过[\s\S]*进入私信/.test(String(message.text||''))));
@@ -361,7 +364,10 @@ export function createOrchestrator(deps) {
         if (!serviceOnly() || !/^\d{2}:\d{2}(?::\d{2})?$/.test(row.time || '')) return false;
         const rowClock = row.time.length === 5 ? row.time + ':00' : row.time;
         let sidebarAt = window.localDate ? Date.parse(window.localDate + 'T' + rowClock + '+08:00') : parseSidebarTimeToday(rowClock,clock());
-        if (window.localDate && !window.allDay && rowClock >= REPLY_WINDOW_START && window.localTime < REPLY_WINDOW_START) {
+        const previousDate = window.extraDate
+          ? window.localDate !== window.extraDate && rowClock > window.localTime
+          : !window.allDay && rowClock >= REPLY_WINDOW_START && window.localTime < REPLY_WINDOW_START;
+        if (window.localDate && previousDate) {
           sidebarAt -= 86_400_000;
         }
         const latest = (scope.messages||[]).reduce((mostRecent, message) =>
