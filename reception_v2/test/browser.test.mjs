@@ -258,3 +258,13 @@ test('only an active, hydrated and scoped thread avoids the repeated click',asyn
     assert.equal(checked,1);
   }
 });
+
+test('cold recovery gives the inbox time to load without weakening admission or retrying navigation',async()=>{
+ const {waitForInbox}=await import('../browser.mjs');
+ for(const recovering of [false,true]){
+   const calls=[];
+   const page={goto:async(url,opts)=>calls.push(opts),locator:()=>({first:()=>({waitFor:async()=>{throw Error('not_ready')}})})};
+   await assert.rejects(waitForInbox(page,'test',recovering),/not_ready/);
+   assert.deepEqual(calls,[{waitUntil:'domcontentloaded',timeout:recovering?65000:20000}]);
+ }
+});

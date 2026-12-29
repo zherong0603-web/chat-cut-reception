@@ -489,8 +489,8 @@ export function browserLaunchOptions({ chromium, headless, visible = false, env 
   return { headless, ...(executablePath?{executablePath}:{}), ...((headless||visible)?{}:{args:['--window-position=-10000,-10000']}) };
 }
 
-async function waitForInbox(page, accountName) {
-  await page.goto('https://sxt.xiaohongshu.com/im/multiCustomerService', { waitUntil: 'domcontentloaded', timeout: 20_000 });
+export async function waitForInbox(page, accountName, recovering=false) {
+  await page.goto('https://sxt.xiaohongshu.com/im/multiCustomerService', { waitUntil: 'domcontentloaded', timeout: recovering ? 65_000 : 20_000 });
   await page.locator('#walle-ad').first().waitFor({ state: 'attached', timeout: 20_000 });
   const readyDeadline = Date.now() + 20_000;
   while (Date.now() < readyDeadline) {
@@ -541,7 +541,7 @@ export function verifiedDirectReply(snapshot, assistantOff) {
     && snapshot.overlayVisible === false && snapshot.takeoverVisible === false;
 }
 
-export async function openBrowser({ profileDir, headless = true, accountId, accountName, card: cardConfig = DEFAULT_CARD, replySchedule = null }) {
+export async function openBrowser({ profileDir, headless = true, recovering = false, accountId, accountName, card: cardConfig = DEFAULT_CARD, replySchedule = null }) {
   const chromium = await loadChromium();
   fs.mkdirSync(profileDir, { recursive: true, mode: 0o700 });
   fs.chmodSync(profileDir, 0o700);
@@ -581,7 +581,7 @@ export async function openBrowser({ profileDir, headless = true, accountId, acco
     } catch {}
   });
   try {
-    await waitForInbox(page, accountName);
+    await waitForInbox(page, accountName, recovering);
     const dismiss = page.locator('.ai-new-hand-modal:visible .d-modal-close:visible');
     if (await dismiss.count() === 1) await dismiss.click({timeout:1500});
   } catch (error) {
