@@ -50,8 +50,9 @@ export function chartData({start,end},slots,interruptions=[]){
   const gaps=interruptions.filter(i=>i.from<end && i.until>dayStart(end) && rows.some(r=>r.name===i.name))
     .map(i=>i.name+' '+clock(Math.max(dayStart(end),i.from))+' 至 '+clock(Math.min(i.until,end)));
   const until=end===dayStart(end)+dayMs?'24:00':clock(end);
-  return {date:date(end-1),until,from:clock(start),rows,today,period,available:available.length,gaps,
-    stale:available.filter(s=>!s.fresh).map(s=>s.name)};
+  const stale=available.filter(s=>!s.fresh).map(s=>s.name);
+  const warning=gaps.length||stale.length?'部分时段记录可能不全，实际人数可能更多。':'';
+  return {date:date(end-1),until,from:clock(start),rows,today,period,available:available.length,gaps,stale,warning};
 }
 
 // Direct inbox URLs do not select the merchant account. Keep a plain locator instead.
@@ -111,6 +112,6 @@ export function visualBody(window,slots,team,file,actions=compactActions(window,
     return [data.date+' 00:00 至 '+data.until+'（北京时间）',title,
       '今日进线 / 其中开口 / 留资 / 已加企微（人）',...rows,
       data.from+' 至 '+data.until+' 进线 '+data.period.visitors+' 人',
-      ...data.gaps.map(s=>s+' 记录可能不全'),...data.stale.map(s=>s+' 读信待核实')].join('  \n')+block;
+      data.warning].filter(Boolean).join('  \n')+block;
   }
 }

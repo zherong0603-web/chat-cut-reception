@@ -189,3 +189,9 @@ test('unverified sends keep a no-resend instruction even for urgent requests and
    assert.doesNotMatch(text,/请优先联系|先问是否/);
  }
 });
+test('a data gap is one plain-language warning, never three extra assignments for operations',()=>{
+ const data=chartData(window,['甲','乙','丙'].map(n=>({...slot(n),fresh:false})),[]);
+ assert.equal(data.warning,'部分时段记录可能不全，实际人数可能更多。');
+ assert.equal(data.stale.length,3);
+ assert.equal(chartData(window,[slot()],[]).warning,'');
+});

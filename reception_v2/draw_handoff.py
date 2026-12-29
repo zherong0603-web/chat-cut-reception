@@ -21,8 +21,7 @@ def render(data):
     total, period = data['today'], data['period']
     rows = data['rows']
     partial = data['available'] != len(rows)
-    notes = [s+' 记录可能不全' for s in data['gaps']]
-    notes.extend(s+' 当前读信待核实' for s in data['stale'])
+    notes = [data['warning']] if data.get('warning') else []
     notes += ['只统计今天进线的人。已加企微计入留资，同一账号每人只算一次。']
     width, margin = 1200, 54
     row_top = 291
