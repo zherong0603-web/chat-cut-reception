@@ -54,44 +54,97 @@ export function readSlot(dir,name,window){
   const db=new DatabaseSync(path.join(dir,'reception-v2.sqlite3'),{readOnly:true});
   try{
     db.exec('BEGIN');
-    const events=db.prepare(`SELECT e.conversation_id uid,e.type,e.platform_time_ms atMs,
-       t.turn_id turnId,i.text,v.nickname FROM events e
-       LEFT JOIN turn_inbound_events i ON i.event_id=e.event_id
-       LEFT JOIN turns t ON t.turn_id=i.turn_id AND t.account_id=e.account_id AND t.conversation_id=e.conversation_id
-       LEFT JOIN conversations v ON v.account_id=e.account_id AND v.conversation_id=e.conversation_id
-       WHERE e.account_id=? AND e.type IN ('NEW_VISITOR','CUSTOMER_MESSAGE')
-       AND e.platform_time_ms>=? AND e.platform_time_ms<? ORDER BY e.platform_time_ms,e.event_id`)
-      .all(a.accountId,window.start,window.end);
-    const visitors=new Set(),latest=new Map(),tasks=[];
-    for(const e of events){
-      if(e.type==='NEW_VISITOR')visitors.add(e.uid);
-      else latest.set(e.uid,e);
-    }
-    const attempts=db.prepare(`SELECT * FROM outbox WHERE account_id=? AND conversation_id=?
-      AND kind='text' AND turn_id=? AND (submitted_at_ms IS NULL OR submitted_at_ms>=?) AND content<>?`);
-    const previous=db.prepare(`SELECT i.text FROM events e JOIN turn_inbound_events i ON i.event_id=e.event_id
-      WHERE e.account_id=? AND e.conversation_id=? AND e.type='CUSTOMER_MESSAGE'
-        AND e.platform_time_ms<? AND e.platform_time_ms>=? ORDER BY e.platform_time_ms DESC LIMIT 1`);
-    const newer=db.prepare("SELECT 1 FROM events WHERE account_id=? AND conversation_id=? AND type='CUSTOMER_MESSAGE' AND platform_time_ms>=? LIMIT 1");
-    for(const e of latest.values()){
-      if(!/^[0-9a-f]{24}$/.test(e.uid)||!e.turnId||!e.text)throw Error('missing_message');
-      if(newer.get(a.accountId,e.uid,window.end))continue;
-      const rows=attempts.all(a.accountId,e.uid,e.turnId,e.atMs,CARD_CLICK_ACK_TEXT);
-      const confirmed=rows.some(row=>{
-        const receipt=JSON.parse(row.evidence_json||'null');
-        return row.state==='sent'&&Number.isFinite(row.submitted_at_ms)&&receipt?.verified===true&&verifyNativeHistory(
-          {kind:'text',accountId:a.accountId,conversationId:e.uid,content:row.content},receipt,e.atMs,row.submitted_at_ms);
-      });
-      const prior=previous.get(a.accountId,e.uid,e.atMs,e.atMs-hour);
-      const history=prior?[{text:prior.text,isCustomerText:true}]:[];
-      const intent=classifyIntent({customerText:e.text,facts,nickname:e.nickname,history});
-      const action=actionFor({kind:intent.kind,confirmed,attempts:rows.length,
-        unsupported:facts.unsupported_regions.some(v=>e.text.includes(v)),
-        thanks:/^(嗯+|好的?|谢谢|收到|了解了|ok)[!！。~～]*$/i.test(e.text.trim())});
-      if(action)tasks.push({time:clock(e.atMs),uid:e.uid,action});
-    }
-    return {name,visitors:visitors.size,opened:latest.size,tasks,fresh};
+    return {name,fresh,...readHourlyData(db,a,facts,window)};
   } finally {db.close();}
+}
+
+// Assign delayed imports to one digest, preserving their actual platform time.
+export function readHourlyData(db,a,facts,{start,end,shiftStart=start-24*hour,final=false}){
+  const events=db.prepare(`SELECT e.conversation_id uid,e.type,e.platform_time_ms atMs,
+    e.detected_at_ms seen,e.event_id eventId,t.turn_id turnId,i.text
+    FROM events e
+    LEFT JOIN turn_inbound_events i ON i.event_id=e.event_id
+    LEFT JOIN turns t ON t.turn_id=i.turn_id AND t.account_id=e.account_id AND t.conversation_id=e.conversation_id
+    WHERE e.account_id=? AND e.type IN ('NEW_VISITOR','CUSTOMER_MESSAGE')
+      AND e.platform_time_ms>=? AND e.platform_time_ms<?
+      AND (e.platform_time_ms>=? OR e.detected_at_ms>=?) AND COALESCE(e.detected_at_ms,0)<?
+    ORDER BY e.platform_time_ms,e.event_id`).all(a.accountId,Math.min(start,shiftStart),end,start,start,final?Number.MAX_SAFE_INTEGER:end);
+  const additions=db.prepare(`SELECT conversation_id uid,MIN(observed_at_ms) atMs
+    FROM contacts WHERE account_id=? AND kind='wecom_added' AND source='profile' AND verified=1
+    GROUP BY conversation_id HAVING MIN(observed_at_ms)>=? AND MIN(observed_at_ms)<?`)
+    .all(a.accountId,start,end);
+  const visitors=new Set(),opened=new Set(),latest=new Map(),tasks=[];
+  const added=new Map(additions.map(r=>[r.uid,r.atMs]));
+  for(const e of events){
+    if(e.atMs>=start)(e.type==='NEW_VISITOR'?visitors:opened).add(e.uid);
+    if(e.type==='CUSTOMER_MESSAGE')latest.set(e.uid,e);
+  }
+  const attempts=db.prepare(`SELECT * FROM outbox WHERE account_id=? AND conversation_id=?
+    AND kind='text' AND turn_id=? AND (state IN ('sending','uncertain','prepared') OR submitted_at_ms IS NULL OR submitted_at_ms>=?) AND content<>?`);
+  const conversation=db.prepare('SELECT nickname,state FROM conversations WHERE account_id=? AND conversation_id=?');
+  const recent=db.prepare(`SELECT i.text FROM events e
+    JOIN turn_inbound_events i ON i.event_id=e.event_id
+    JOIN turns t ON t.turn_id=i.turn_id AND t.account_id=e.account_id AND t.conversation_id=e.conversation_id
+    WHERE e.account_id=? AND e.conversation_id=? AND e.type='CUSTOMER_MESSAGE'
+      AND e.platform_time_ms>=? AND e.platform_time_ms<=? AND e.event_id<>?
+    ORDER BY e.platform_time_ms DESC,e.event_id DESC LIMIT 8`);
+  const reported=db.prepare(`SELECT 1 FROM events e JOIN turn_inbound_events i ON i.event_id=e.event_id
+    WHERE e.account_id=? AND e.conversation_id=? AND e.type='CUSTOMER_MESSAGE'
+      AND i.turn_id=? AND e.platform_time_ms BETWEEN ? AND ? AND i.text=? AND e.detected_at_ms<? LIMIT 1`);
+  const earlier=db.prepare(`SELECT 1 FROM events WHERE account_id=? AND conversation_id=?
+    AND type IN ('NEW_VISITOR','CUSTOMER_MESSAGE') AND platform_time_ms<? LIMIT 1`);
+  const newer=db.prepare("SELECT 1 FROM events WHERE account_id=? AND conversation_id=? AND type='CUSTOMER_MESSAGE' AND platform_time_ms>? AND platform_time_ms<? AND detected_at_ms<? LIMIT 1");
+  let oldAdded=0,confirmed=0;
+  for(const uid of new Set([...latest.keys(),...added.keys()])){
+    let e=latest.get(uid);
+    if(!/^[0-9a-f]{24}$/.test(uid)||(e&&(!e.turnId||!e.text)))throw Error('missing_message');
+    if(e&&e.atMs<start&&reported.get(a.accountId,uid,e.turnId,Math.max(shiftStart,e.atMs-1000),e.atMs+1000,e.text,start)){
+      if(!added.has(uid))continue;
+      e=null;
+    }
+    const old=added.has(uid)&&!visitors.has(uid)&&!!earlier.get(a.accountId,uid,start);
+    if(old)oldAdded++;
+    const meta=conversation.get(a.accountId,uid);
+    const prior=recent.all(a.accountId,uid,shiftStart,e?.atMs??end-1,e?.eventId??'').map(r=>r.text).filter(Boolean);
+    // Only consult a past conversation when this shift has no question from the customer.
+    if(!e&&!prior.length)prior.push(...recent.all(a.accountId,uid,0,shiftStart-1,'').map(r=>r.text).filter(Boolean));
+    const text=e?.text||prior.shift()||'';
+    const history=prior.toReversed().map(text=>({text,isCustomerText:true}));
+    const nickname=meta?.nickname;
+    const {kind}=classifyIntent({customerText:text,facts,nickname,history});
+    const kinds=[kind,...prior.map(customerText=>classifyIntent({customerText,facts,nickname}).kind)];
+    const context=[text,...prior].join('\n');
+    const unsupported=facts.unsupported_regions.some(v=>context.includes(v));
+    const otherReturn=/(?:非本仓|非你们仓|其他仓|别的仓|不是你们仓).{0,16}(?:退货|退件)|(?:退货|退件).{0,16}(?:非本仓|非你们仓|其他仓|别的仓|不是你们仓)/s.test(context);
+    const closed=meta?.state==='stopped'||kinds.includes('refusal');
+    const reject=kinds.find(v=>['personal_shipping','peer_cooperation','unsupported_business'].includes(v));
+    const excluded=closed||otherReturn||unsupported||reject;
+    const rows=e?attempts.all(a.accountId,uid,e.turnId,e.atMs,CARD_CLICK_ACK_TEXT):[];
+    const replied=rows.some(row=>{
+      const receipt=JSON.parse(row.evidence_json||'null');
+      return row.state==='sent'&&Number.isFinite(row.submitted_at_ms)&&row.submitted_at_ms>=e.atMs&&receipt?.verified===true&&verifyNativeHistory(
+        {kind:'text',accountId:a.accountId,conversationId:uid,content:row.content},receipt,e.atMs,row.submitted_at_ms);
+    });
+    if(replied&&e.atMs>=start)confirmed++;
+    let action=null;
+    if(e&&!closed&&!newer.get(a.accountId,uid,e.atMs,end,final?Number.MAX_SAFE_INTEGER:end)){
+      const question=kind==='contact_added'&&/价格|费用|报价|多少钱|[?？]|想问|想了解|如何|怎么|吗$/.test(text);
+      action=actionFor({kind:reject||(question?'other':kind),confirmed:replied,attempts:rows.length,unsupported,
+        thanks:/^(嗯+|好的?|谢谢|收到|了解了|ok)[!！。~～]*$/i.test(text.trim())});
+      if(otherReturn&&action){
+        action='非本仓退货不接。'+(rows.length?'请核对原回复，不要重发。':'若还没答，直接婉拒。')+'不发卡，不转销售。';
+      }else if(otherReturn&&replied&&rows.some(r=>/加一下|加我|企微名片/.test(r.content))){
+        action='非本仓退货不接。请核对已发回复，不要再发卡或转销售。';
+      }
+    }
+    const follow=added.has(uid)&&!excluded;
+    if(!action&&!follow)continue;
+    const topic=/代发/.test(context)?'代发咨询':/报价|价格|费用|多少钱/.test(context)?'询价':'';
+    tasks.push({uid,time:clock(e?.atMs??added.get(uid)),action,follow,topic,old,pending:rows.length>0,
+      addedTime:follow?clock(added.get(uid)):null,
+      late:e&&e.atMs<start?clock(e.seen):null});
+  }
+  return {visitors:visitors.size,opened:opened.size,added:added.size,oldAdded,confirmed,tasks};
 }
 export function collectSlots(window,accounts=reportSlots(),read=readSlot){
   return accounts.map(([dir,name])=>{
@@ -99,19 +152,55 @@ export function collectSlots(window,accounts=reportSlots(),read=readSlot){
     catch{return {name,missing:true,fresh:false,tasks:[]}}
   });
 }
-export function formatSummary({start,end},slots){
+const shanghaiDay=ms=>new Date(ms+8*hour).toISOString().slice(0,10);
+export function formatSummary({start,end},slots,team={}){
+  const owner=team.operators?.[shanghaiDay(end)]||team.defaultOperator||'社群运营';
+  const reader=team.reader?team.reader+'，':'';
+  const date=shanghaiDay(start).slice(5).split('-').map(Number);
+  const parts=['**小红书接待战报｜'+date[0]+' 月 '+date[1]+' 日 '+clock(start)+' 至 '+
+    (clock(end)==='00:00'?'24:00':clock(end))+'（北京时间）**'];
   const available=slots.filter(s=>!s.missing);
-  const missing=slots.filter(s=>s.missing).map(s=>s.name);
-  const total=k=>available.reduce((n,s)=>n+s[k],0);
-  const rows=slots.flatMap(s=>s.tasks.map(t=>
-    s.name+' '+t.time+'  [查看对话](https://sxt.xiaohongshu.com/im/multiCustomerService?cUserId='+t.uid+')\n\n'+t.action));
-  const date=new Date(start+8*hour).toISOString().slice(5,10).replace('-','/');
-  const unknown=available.filter(s=>!s.fresh).map(s=>s.name);
-  return ['小红书 '+date+' '+clock(start)+' 至 '+(clock(end)==='00:00'?'24:00':clock(end)),
-    available.length?available.length+' 个账号共记录进线 '+total('visitors')+' 人，开口 '+total('opened')+' 人（含老客）。'+(rows.length?'请核对 '+rows.length+' 位，已回就跳过。':''):'本小时数据未核实。',
-    ...(missing.length?['缺少记录，请核对 '+missing.join('、')]:[]),
-    ...(unknown.length?['暂未核实读信状态：'+unknown.join('、')]:[]),
-    ...rows].join('\n\n');
+  const work=available.flatMap(s=>s.tasks.map(t=>({...t,name:s.name})))
+    .sort((a,b)=>Number(!!b.action)-Number(!!a.action));
+  const checks=work.filter(t=>t.action).length,handovers=work.filter(t=>t.follow).length;
+  const todo=[];
+  if(checks)todo.push('请核对 '+checks+' 条回复');
+  if(handovers)todo.push((checks?'另有 ':'有 ')+handovers+' 位客户已加企微，请确认'+owner+'是否接上');
+  const partial=available.length<slots.length;
+  if(!available.length)parts.push(reader+'本小时数据未核实。');
+  else if(todo.length)parts.push(reader+todo.join('，')+'。'+(handovers?'':'本班接待由'+owner+'负责。'));
+  else parts.push(reader+'本班接待由'+owner+'负责。'+'本小时记录中暂无新增待办。');
+  if(partial&&available.length)parts.push('已核对 '+available.length+' 个账号，进线 '+
+    available.reduce((n,s)=>n+s.visitors,0)+' 人，开口 '+available.reduce((n,s)=>n+s.opened,0)+' 人。');
+  slots.forEach((s,i)=>{
+    const title='**'+(['①','②','③'][i]||String(i+1))+' '+s.name+'**';
+    if(s.missing){parts.push(title+'  \n数据未核实。');return;}
+    const counts=[];
+    if(s.visitors||s.opened){
+      counts.push((s.visitors?'进线 '+s.visitors+' 人':'未记录新进线')+'，开口 '+s.opened+' 人');
+      if(s.opened&&s.confirmed)counts.push(s.confirmed+' 人最后一句已确认回复');
+    }else counts.push('本小时暂无进线或开口记录');
+    const unconfirmed=s.tasks.filter(t=>t.action&&!t.late&&t.pending).length;
+    const missing=s.tasks.filter(t=>t.action&&!t.late&&!t.pending).length;
+    if(missing)counts.push(missing+' 人未查到自动回复');
+    if(unconfirmed)counts.push(unconfirmed+' 人需核对回复');
+    if(s.added)counts.push('首次确认 '+s.added+' 人已加企微'+(s.oldAdded?'（老客 '+s.oldAdded+' 人）':''));
+    const late=s.tasks.filter(t=>t.late).length;
+    if(late)counts.push('另有 '+late+' 条早前咨询待核对');
+    if(!s.fresh)counts.push('暂未核实读信状态');
+    parts.push(title+'  \n'+counts.join('，')+'。');
+  });
+  if(work.length)parts.push('**请优先处理**');
+  for(const t of work){
+    const notes=[];
+    if(t.late)notes.push('早前咨询，'+t.late+' 才记录到。');
+    if(t.action)notes.push((!t.follow&&t.topic&&!t.action.includes('不接')?t.topic+'。':'')+t.action);
+    if(t.follow)notes.push((t.old?'老客':'')+t.topic+(t.old||t.topic?'，':'')+(t.addedTime===t.time?'':t.addedTime+' ')+'已确认加企微。请核对'+owner+'是否已接上，不用再发卡。');
+    parts.push('**'+t.time+'｜'+t.name+'**  \n'+notes.join('')+
+      '  \n[查看客户对话](https://sxt.xiaohongshu.com/im/multiCustomerService?cUserId='+t.uid+')');
+  }
+  if(work.length)parts.push('已处理的客户直接跳过。');
+  return parts.join('\n\n');
 }
 function call(args){
   return JSON.parse(execFileSync('dws',args,{encoding:'utf8',timeout:45000,stdio:['ignore','pipe','pipe']}));
@@ -123,7 +212,7 @@ function main(){
   if(!stat.isFile()||stat.nlink!==1||stat.uid!==process.getuid()||(stat.mode&0o777)!==0o600)throw Error('unsafe_config');
   const pin=JSON.parse(fs.readFileSync(file));
   const dry=process.argv[2]==='--preview';
-  const window=hourWindow(dry?pin.first:Date.now(),pin);
+  const window=hourWindow(dry?(pin.report?.first??pin.first):Date.now(),pin);
   if(!window)return;
   fs.mkdirSync(folder,{recursive:true,mode:0o700});
   const key='xhs-hourly-'+window.end;
@@ -132,8 +221,11 @@ function main(){
     if(prior.state!=='accepted')throw Error('unverified_delivery');
     return;
   }
+  if(pin.report && window.end<pin.report.first)return;
+  window.shiftStart=pin.report?.shiftStart??pin.first-hour;
+  window.final=window.end===pin.last;
   const slots=collectSlots(window);
-  const body=formatSummary(window,slots);
+  const body=formatSummary(window,slots,pin.report);
   const people=call(['contact','+search-user','--query',pin.name]);
   const info=call(['chat','+conversation-info','--open-dingtalk-id',pin.id]);
   if(!people.ok||!info.success||!verifyRecipient(pin,people.data.users,info.result.conversationInfo))throw Error('recipient_mismatch');
