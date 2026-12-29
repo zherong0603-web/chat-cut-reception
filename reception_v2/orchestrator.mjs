@@ -153,6 +153,13 @@ export function createOrchestrator(deps) {
   }
 
 
+  function heldWithoutSubmission(conversation) {
+    if (conversation?.state !== ConversationState.NEEDS_HUMAN || !conversation.latestTurnId) return null;
+    const turn = deps.store.getTurn(conversation.latestTurnId);
+    return turn?.state === ConversationState.NEEDS_HUMAN && turn.attemptCount === 0 &&
+      !deps.store.listIntents(turn.turnId).length ? turn : null;
+  }
+
   async function processRow(row, { contactOnly = false, liveSinceMs = null } = {}) {
     if (!row || typeof row.uid !== 'string') throw new TypeError('sidebar_row_required');
     const window=replyWindow();if(!window.allowed)return {state:'outside_reply_hours',skipped:true,reply_window:window};
@@ -200,7 +207,18 @@ export function createOrchestrator(deps) {
       let firstProfileWeCom = false;
       if (!scope || scope.accountId !== deps.accountId || scope.conversationId !== row.uid) throw new Error('selected_scope_mismatch');
       // Loading can finish on a stale snapshot, or after an operator has answered.
+      const held = !contactOnly && !cardClickCandidate && heldWithoutSubmission(previous);
       const recoveryCheck = () => {
+        if (held) {
+          const last = sourceMessages(scope).at(-1);
+          if (!last?.isCustomerText || !last.nativeId || last.direction !== 'left' ||
+              last.type !== 'TEXT' || last.ai || last.system || !Number.isFinite(last.platformTimeMs) ||
+              last.platformTimeMs < held.quietUntilMs || last.platformTimeMs > scopeReadAtMs ||
+              scope.messages.some(m => m.direction === 'right' && m.type === 'TEXT' &&
+                !m.system && m.platformTimeMs >= last.platformTimeMs) ||
+              deps.store.getLatestTextSubmissionAt(scope.accountId,scope.conversationId) >= last.platformTimeMs)
+            return {state:ConversationState.NEEDS_HUMAN,skipped:true};
+        }
         if (!recovering) return null;
         const last = sourceMessages(scope).at(-1);
         if (!last || !Number.isFinite(last.platformTimeMs) || last.platformTimeMs < liveSinceMs ||
@@ -285,6 +303,7 @@ export function createOrchestrator(deps) {
         const eventId=currentNativeClick?.nativeId??`sidebar-card-click:${scope.accountId}:${scope.conversationId}:${row.time||''}:${String(row.preview||'').replace(/\s+/g,'_').slice(0,40)}`;
         if(!sourceTimeEligible(clickTime))return {state:'outside_inbound_reply_window',skipped:true};
         const clickTurn=deps.store.ingestInbound({accountId:scope.accountId,conversationId:scope.conversationId,eventId,text:'',type:'CARD_CLICK',platformTimeMs:clickTime,nickname:scope.nickname,minTurnOpenedAtMs:sourceWindowStart(),evidence:{source:'platform_ui',preview:row.preview}});
+        if(clickTurn.state===ConversationState.NEEDS_HUMAN)return {state:clickTurn.state,skipped:true};
         if(!sourceTimeEligible(clickTurn.openedAtMs))return {state:'outside_inbound_reply_window',skipped:true};
         if (serviceOnly() || route.channel !== 'wecom') return;
         const content=CARD_CLICK_ACK_TEXT;
@@ -454,7 +473,9 @@ export function createOrchestrator(deps) {
       if (serviceOnly() && (scopeBehindSidebar() || !eligibleMessages().length)) return noContactQuestion();
       if (!turn) return { state: 'no_turn' };
       if(!sourceTimeEligible(turn.openedAtMs))return {state:'outside_inbound_reply_window',skipped:true};
-      if (turn.state !== ConversationState.CHATTING && turn.attemptCount > 0) return { state: turn.state, skipped: true };
+      // A duplicate can be handed to a person before any send was attempted.
+      if (turn.state === ConversationState.NEEDS_HUMAN ||
+          (turn.state !== ConversationState.CHATTING && turn.attemptCount > 0)) return { state: turn.state, skipped: true };
       if (turn.attemptCount >= 3) return { state: turn.state, reason: 'turn_attempt_limit_reached' };
       const priorTurnIntents = turn.attemptCount > 0 ? deps.store.listIntents(turn.turnId) : [];
       if (pendingTurns.has(turn.turnId) || priorTurnIntents.some(intent => intent.content !== CARD_CLICK_ACK_TEXT &&
@@ -605,8 +626,11 @@ export function createOrchestrator(deps) {
       ? rowReplyEligible(row)
       : processToday && row.leadSignal !== true && rowInCurrentShift(row))
       .filter(row => {
-        const current = deps.store.getConversation(deps.accountId,row.uid)?.state;
-        return !heldStates.has(current) || (current === ConversationState.CONTACT_OBTAINED && row.needsReply === true);
+        const conversation = deps.store.getConversation(deps.accountId,row.uid);
+        const current = conversation?.state;
+        return !heldStates.has(current) || (row.needsReply === true &&
+          (current === ConversationState.CONTACT_OBTAINED ||
+           (processToday && !/对方已点击你的企业微信联系卡/.test(row.preview || '') && heldWithoutSubmission(conversation))));
       })
       .slice(0, Math.max(0, maxRows));
     const results = [], failuresByUid = new Map(), overdueUids=new Set();

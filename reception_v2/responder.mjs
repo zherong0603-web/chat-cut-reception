@@ -24,10 +24,22 @@ function customerContext(customerText, history) {
 function isPersonalShipping(text, facts, history) {
   const context=customerContext(text,history);
   if((facts.unsupported_services||[]).some(value=>context.includes(value)))return true;
-  return /(?:个人|私人).{0,8}(?:快递|寄件|邮寄|包裹|转运|代购)/.test(context) ||
-    /代购.{0,20}(?:转运|寄|发|邮寄)/.test(context) ||
-    /(?:网站|电商|平台).{0,30}(?:买|购|下单).{0,80}(?:不寄|不能寄|无法寄|转运|寄回|寄到).{0,15}(?:中国|国内)/s.test(context) ||
-    /不寄(?:到)?(?:中国|国内).{0,60}(?:可以|能).{0,8}(?:操作|处理|寄)/s.test(context);
+  if (/(?:个人|私人).{0,8}(?:快递|寄件|邮寄|包裹|转运|代购)/.test(context) ||
+      /代购.{0,20}(?:转运|寄|发|邮寄)/.test(context)) return true;
+  // Use only the buyer's adjacent message for a split shopping request.
+  const last = text.trim();
+  const previous = (history || []).filter(m => m?.isCustomerText && m.text?.trim() &&
+    !last.split('\n').includes(m.text.trim())).at(-1)?.text || '';
+  const shipping = /(?:寄|邮|转寄|转运|发|代收|送)\s*(?:(?:回到?|到|往|至)?\s*(?:中国|国内)|回国(?!外|际|内|家))/;
+  const shopping = value => /ebay|亚马逊|amazon|海淘|网购|购物|网站|电商|平台/i.test(value)
+    && /购物|下单|买|代收|海淘|网购/.test(value);
+  const adjacent = previous + '\n' + last;
+  if (/(?:不想|无需|不用|不要|不需要|不必|不打算|不考虑).{0,8}(?:寄|邮|运|送|发|代收)/.test(last))return false;
+  const commercialOrder = /整柜|备货|一件代发|批量|退货|退件|仓库地址|买家下单|批发|统一寄回|采购|客户的?订单|店铺订单/;
+  const seller = /我们公司|我司|本公司|(?:我是|我们是|从事|经营|开|做|我的).{0,12}(?:卖家|商家|电商|店铺|店主)|(?:平台|ebay|亚马逊|跨境|电商)\s*(?:卖家|商家|店主)/i;
+  if (commercialOrder.test(adjacent) || seller.test(adjacent))return false;
+  if (shipping.test(last) && shopping(adjacent))return true;
+  return /不寄(?:到)?(?:中国|国内)/.test(previous) && /(?:可以|能).{0,8}(?:操作|处理|寄)/.test(last);
 }
 
 
@@ -124,7 +136,7 @@ export function composeReply({ customerText, facts, conversationId, avoidTexts =
     text: '抱歉，找货盘、个人转运/快递、自发货、移仓换标、其他仓退货及自发货退件我们都不接，感谢理解。', nextState: ConversationState.STOPPED, needsHuman: false, offerCard: false, intent,
   };
   if (intent.kind === 'personal_shipping') return {
-    text: '个人快递、个人包裹和个人转运业务我们目前不做，主要服务跨境电商卖家的美国、墨西哥海外仓、头程和一件代发等企业物流需求。',
+    text: '抱歉，我们不做个人快递和个人转运。',
     nextState: ConversationState.STOPPED, needsHuman: false, offerCard: false, intent,
   };
   if (intent.kind === 'support_waiting') return {

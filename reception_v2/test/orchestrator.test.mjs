@@ -1085,3 +1085,65 @@ test('relief shift handles daytime demand but never takes over a stale platform 
    } finally {f.store.close();fs.rmSync(f.dir,{recursive:true,force:true});}
  }
 });
+
+test('repeated personal shopping enquiries close after one refusal with no card',async()=>{
+  const f=fixture();
+  const scope=f.scopeFor(u1);
+  const base=scope.messages[0];
+  scope.messages=[];
+  const o=createOrchestrator({...f.orchestrator.deps,selectConversation:async()=>scope});
+  try{
+    for(let i=0;i<3;i++){
+      scope.messages.push({...base,text:'从 eBay 购物后能把包裹寄回国内么',nativeId:base.nativeId+i,platformTimeMs:1000+i*2000});
+      await o.processRow({uid:u1,needsReply:true});
+    }
+    assert.equal(f.store.getConversation(accountId,u1).state,'stopped');
+    assert.equal(f.state.calls.filter(x=>x==='text-send').length,1);
+    assert.equal(f.state.calls.filter(x=>x==='card-send').length,0);
+  }finally{f.store.close();fs.rmSync(f.dir,{recursive:true,force:true});}
+});
+test('a turn already handed to a person must not send on restart even without an attempt',async()=>{
+  const f=fixture();
+  const scope=f.scopeFor(u1);
+  const deps={...f.orchestrator.deps,selectConversation:async()=>scope};
+  const o=createOrchestrator({...deps,composeReply:()=>({text:'重复话术',offerCard:false,nextState:'waiting_contact'})});
+  try{
+    await o.processRow({uid:u1,needsReply:true});
+    scope.messages.push({...scope.messages[0],nativeId:scope.messages[0].nativeId+'next',text:'新的问题',platformTimeMs:3000});
+    const result=await o.processRow({uid:u1,needsReply:true});
+    assert.equal(result.state,'needs_human');
+    const restart=createOrchestrator({...deps,composeReply:()=>({text:'调整后的文案',offerCard:false,nextState:'waiting_contact'})});
+    await restart.processRow({uid:u1,needsReply:true});
+    assert.equal(f.state.calls.filter(x=>x==='text-send').length,1);
+  }finally{f.store.close();fs.rmSync(f.dir,{recursive:true,force:true});}
+});
+
+function heldFixture(delay, {click=false,answered=false}={}) {
+  const now=Date.parse('2026-11-21T18:10:00+08:00');
+  const text='对方已点击你的企业微信联系卡';
+  const f=scheduledNativeFixture({now,preview:click?text:'咨询美国仓'});
+  const prior={...f.scope.messages[0],text:'之前的问题',nativeId:'held-native',platformTimeMs:now-delay};
+  const t=f.store.ingestInbound({accountId,conversationId:u1,eventId:prior.nativeId,text:prior.text,platformTimeMs:prior.platformTimeMs});
+  f.store.setTurnState(t.turnId,'needs_human');
+  f.store.setConversationState(accountId,u1,'needs_human');
+  if(click)Object.assign(f.scope.messages[0],{direction:'center',type:'RICH_HINT',text,isCustomerText:false});
+  f.scope.messages.unshift(prior);
+  if(answered)f.scope.messages.push({direction:'right',type:'TEXT',text:'人工已答',nativeId:'operator',platformTimeMs:now});
+  return f;
+}
+test('card click cannot bypass a manual hold on the same turn',async()=>{
+  const f=heldFixture(799,{click:true});
+  try{
+    await f.o.processRow(f.rows[0]);
+    assert.equal(f.state.calls.filter(x=>x==='text-send').length,0);
+  }finally{f.store.close();fs.rmSync(f.dir,{recursive:true,force:true});}
+});
+test('restart only accepts an actual new unanswered customer question after a zero-attempt hold',async()=>{
+  for(const [delay,answered,count] of [[799,false,0],[800,false,1],[1600,true,0]]){
+    const f=heldFixture(delay,{answered});
+    try{
+      await f.o.sweepVisibleOverdue({processToday:true,contactScan:false});
+      assert.equal(f.state.calls.filter(x=>x==='text-send').length,count,String(delay));
+    }finally{f.store.close();fs.rmSync(f.dir,{recursive:true,force:true});}
+  }
+});

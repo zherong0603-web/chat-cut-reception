@@ -236,3 +236,37 @@ test('night complaint goes to community operations without another invitation',(
     assert.equal(r.offerCard,false);
   }
 });
+
+test('personal eBay forwarding back to China is declined once without a card',()=>{
+ for(const customerText of ['从 eBay 购物后能把包裹寄回国内么','请问 eBay 代收回国支持吗','在 ebay 买了东西，能帮我寄回国内吗']){
+   const reply=composeReply({customerText,facts,conversationId:'forwarding',wecomCardState:'unconfirmed',
+     avoidTexts:['您可以直接在这里说下具体需求。','在的，您主要想了解哪项海外仓服务？']});
+   assert.equal(reply.intent.kind,'personal_shipping');
+   assert.equal(reply.offerCard,false);
+   assert.match(reply.text,/不接|不做/);
+ }
+ for(const text of ['美国eBay店铺一件代发','美国eBay客户购物，发往美国','美国eBay卖家想了解海外仓报价']){
+   assert.notEqual(classifyIntent({customerText:text,facts}).kind,'personal_shipping');
+ }
+});
+
+test('forwarding is inbound to China for buyers, with current request or its previous line',()=>{
+ const buyer=[{isCustomerText:true,text:'我在 eBay 买了鞋子'}];
+ for(const text of ['能帮我寄回国内吗','能转运到中国吗','寄回 中国','寄回到国内','能代收回国吗']){
+   assert.equal(classifyIntent({customerText:text,facts,history:[...buyer,{text,isCustomerText:true}]}).kind,'personal_shipping',text);
+ }
+ for(const text of ['我在eBay买了东西，卖家不直邮中国，可以代收寄回国内吗','我在ebay购物，店铺不发货，可以转寄中国吗']){
+   assert.equal(classifyIntent({customerText:text,facts}).kind,'personal_shipping',text);
+ }
+});
+test('commercial orders, other destinations, and stale purchase history stay eligible',()=>{
+ for(const text of ['我们是eBay电商，代收客户的订单寄回国内可以吗','我们公司在亚马逊下单采购样品寄回中国','我做eBay店铺，买家下单后统一寄回国内','eBay买家下单，不用寄回中国，只发美国本地','美国eBay购物转寄国外','美国eBay购物转寄国际地址','我是eBay平台卖家，客户购物后批量寄回中国','美国eBay平台购物整柜备货寄回中国','我们是eBay商家，下单后发回国内','我不想在eBay购物寄回中国','美国仓报价']){
+   assert.notEqual(classifyIntent({customerText:text,facts}).kind,'personal_shipping',text);
+ }
+});
+
+test('buyer follow-up honors the preceding seller identity and ignores unrelated history',()=>{
+ const seller=[{isCustomerText:true,text:'我是eBay卖家'}];
+ assert.notEqual(classifyIntent({customerText:'eBay买家购物后寄回中国',facts,history:seller}).kind,'personal_shipping');
+ assert.equal(classifyIntent({customerText:'我在 eBay 买了个杯子想邮回中国',facts}).kind,'personal_shipping');
+});
