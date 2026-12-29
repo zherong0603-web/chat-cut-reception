@@ -270,3 +270,13 @@ test('buyer follow-up honors the preceding seller identity and ignores unrelated
  assert.notEqual(classifyIntent({customerText:'eBay买家购物后寄回中国',facts,history:seller}).kind,'personal_shipping');
  assert.equal(classifyIntent({customerText:'我在 eBay 买了个杯子想邮回中国',facts}).kind,'personal_shipping');
 });
+test('consumer purchases need no marketplace name and cannot override a later seller enquiry',()=>{
+ for(const text of ['在美国买了双鞋，能帮我寄回中国吗？','美国官网买了个包想寄到国内','我想在美国网站买东西但他不寄中国']){
+   const reply=composeReply({customerText:text,facts,conversationId:'buyer'});
+   assert.equal(reply.offerCard,false,text);
+   assert.match(reply.text,/不做|不接/);
+ }
+ const old=[{isCustomerText:true,text:'我在美国买了双鞋',platformTimeMs:1000}];
+ const current={isCustomerText:true,text:'现在我们公司要用美国仓一件代发',platformTimeMs:900000};
+ assert.equal(composeReply({customerText:current.text,history:[...old,current],facts,conversationId:'store'}).offerCard,true);
+});

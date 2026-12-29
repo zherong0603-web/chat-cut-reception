@@ -1,5 +1,5 @@
 import { DEFAULT_CARD } from './account-config.mjs';
-import { CARD_CLICK_ACK_TEXT, ConversationState, normalizeText } from './domain.mjs';
+import { CARD_CLICK_ACK_TEXT, ConversationState, merchantAnswer, normalizeText } from './domain.mjs';
 import { platformTimeInReplyWindow, replyWindowStartMs, sidebarTimeInReplyWindow, REPLY_WINDOW_START } from './reply-schedule.mjs';
 import { classifyIntent, isContactAdded, isPeerProfile, isRefusal } from './responder.mjs';
 
@@ -62,6 +62,7 @@ export function createOrchestrator(deps) {
   const required = ['store','sender','composeReply','facts','readSidebar','selectConversation','readContacts','revealMaskedContacts','notifier','now','accountId'];
   for (const key of required) if (!deps[key]) throw new TypeError('missing_dependency_' + key);
   const state = { baselineReady: false, lastWindowAllowed: null, seen: new Map(), replyCheckAt: new Map(), takeoverRetryAt: new Map(), sourceRechecks: new Map(), contactFailureUntil: new Map(), processing: false, contactCursor: 0, nextContactScanAt: 0 };
+  const replyRetries = new Map();
   const fingerprint=row=>JSON.stringify([row.time??null,row.preview??'',row.statusTags||[],row.statusText||'']);
   const liveRowKey = row => JSON.stringify([row.time ?? null, row.preview ?? '']);
   const sourceRecheckFor = row => {
@@ -104,7 +105,7 @@ export function createOrchestrator(deps) {
   const setBaseline=rows=>{state.seen=new Map((rows||[]).map(row=>[row.uid,fingerprint(row)]));state.replyCheckAt=new Map((rows||[]).filter(row=>row.needsReply===true).map(row=>[row.uid,clock()+1000]));};
   const sleep=deps.sleep||(ms=>new Promise(resolve=>setTimeout(resolve,ms)));
   const stopping=()=>deps.isStopping?.()===true;
-  const isTransientTakeoverError=error=>/outside_reply_hours|native_takeover_control_required|exact_visible_customer_row_required|target_message_dom_not_hydrated|selected_scope_mismatch|scope_not_ready|page_not_visible/.test(String(error?.message||error));
+  const isTransientTakeoverError=error=>/outside_reply_hours|native_takeover_control_required|native_manual_mode_not_confirmed|active_contact_not_unique|active_customer_required|active_uid_changed_before_send|exact_visible_customer_row_required|target_message_dom_not_hydrated|conversation_messages_not_hydrated|selected_scope_mismatch|scope_not_ready|page_not_visible/.test(String(error?.message||error));
   const enqueue=async input=>stopping()?null:deps.notifier.enqueue(input);
   const notifyBlocked=async input=>stopping()?null:deps.notifier.notifyBlocked(input);
 
@@ -160,12 +161,34 @@ export function createOrchestrator(deps) {
       !deps.store.listIntents(turn.turnId).length ? turn : null;
   }
 
-  async function processRow(row, { contactOnly = false, liveSinceMs = null } = {}) {
+  async function processRow(row, options = {}) {
     if (!row || typeof row.uid !== 'string') throw new TypeError('sidebar_row_required');
     const window=replyWindow();if(!window.allowed)return {state:'outside_reply_hours',skipped:true,reply_window:window};
     if(state.processing) throw new Error('orchestrator_busy');
     state.processing = true;
+    const retry = replyRetries.get(row.uid);
+    const recovery = {canRetry: !options.contactOnly, source: null};
     try {
+      if (!options.contactOnly) {
+        replyRetries.delete(row.uid);
+        state.takeoverRetryAt.delete(row.uid);
+      }
+      return await processSelectedRow(row, options, recovery);
+    } catch (error) {
+      // Retry the complete selection only until the first possible outbound action.
+      if (!recovery.canRetry || !isTransientTakeoverError(error) || stopping() || !replyWindow().allowed)
+        throw error;
+      const attempts=(retry?.attempts || 0)+1;
+      replyRetries.set(row.uid,{key:liveRowKey(row),since:options.liveSinceMs,
+        attempts,source:recovery.source??retry?.source,at:clock()+(attempts===1?200:attempts===2?500:2000)});
+      return {skipped:true,reason:'awaiting_takeover_retry'};
+    }
+    finally { busyObservation = null; state.processing = false; }
+  }
+
+  async function processSelectedRow(row, { contactOnly = false, liveSinceMs = null, afterTakeover = null, minSource = null }, recovery) {
+      const window=replyWindow();
+      if (!window.allowed || stopping()) return {state:'outside_reply_hours',skipped:true};
       const cardClickCandidate=supportsWeCom && /对方已点击你的企业微信联系卡/.test(String(row.preview||''))&&rowInCurrentShift(row);
       const previous = deps.store.getConversation(deps.accountId, row.uid);
       const priorState = previous?.state;
@@ -214,8 +237,11 @@ export function createOrchestrator(deps) {
           if (!last?.isCustomerText || !last.nativeId || last.direction !== 'left' ||
               last.type !== 'TEXT' || last.ai || last.system || !Number.isFinite(last.platformTimeMs) ||
               last.platformTimeMs < held.quietUntilMs || last.platformTimeMs > scopeReadAtMs ||
-              scope.messages.some(m => m.direction === 'right' && m.type === 'TEXT' &&
-                !m.system && m.platformTimeMs >= last.platformTimeMs) ||
+              /^(?:好的?|收到|谢谢|嗯+|了解了|明白了|ok)[!！。~～]*$/i.test(last.text.trim()) ||
+              merchantAnswer(scope.messages,last.platformTimeMs) ||
+              (!row.needsReply && (!deps.store.hasDuplicateHold(held) ||
+                normalizeText(row.preview||'')!==normalizeText(last.text) ||
+                row.time!==new Date(last.platformTimeMs+8*3600_000).toISOString().slice(11,19))) ||
               deps.store.getLatestTextSubmissionAt(scope.accountId,scope.conversationId) >= last.platformTimeMs)
             return {state:ConversationState.NEEDS_HUMAN,skipped:true};
         }
@@ -268,7 +294,7 @@ export function createOrchestrator(deps) {
       // A legacy form or personal card never authorizes collecting contact details.
       const route = {card: supportsWeCom ? defaultCard : null, sender:deps.sender,
         channel:supportsWeCom ? 'wecom' : 'text'};
-      const excluded = intent => peerProfile || ['refusal','peer_cooperation','unsupported_business','personal_shipping'].includes(intent.kind);
+      const excluded = intent => peerProfile || ['refusal','peer_cooperation','unsupported_business','personal_shipping','buyer_pending'].includes(intent.kind);
       const preIntent = intentFor(currentInbound);
       const preExcluded = excluded(preIntent);
       // The profile timestamp is when we first saw the badge, not when the
@@ -295,7 +321,32 @@ export function createOrchestrator(deps) {
       const pendingQuestion = currentQuestion();
       if(peerProfile&&!hasCustomerSpeech)return {state:ConversationState.STOPPED,reason:'peer_profile_silent'};
       if(contactOnly&&preExcluded)return {state:ConversationState.STOPPED,reason:'excluded_contact_scan_skipped'};
-      if (!contactOnly || (cardClickedToday && !serviceOnly())) await route.sender.enterHumanMode(scope,Math.max(...sourceMessages(scope).map(message=>message.platformTimeMs),...(currentNativeClick?[currentNativeClick.platformTimeMs]:[])));
+      const sourceAt = () => Math.max(sourceMessages(scope).at(-1)?.platformTimeMs ?? -Infinity,
+        cardClickedToday ? currentNativeClick?.platformTimeMs ?? -Infinity : -Infinity);
+      const alreadyAnswered = () => {
+        const inbound=sourceMessages(scope);
+        const lastQuestion=inbound.findLast(m=>m.isCustomerText) ?? inbound.at(-1);
+        const since=lastQuestion?.isEntryHint ? sourceWindowStart() ?? lastQuestion.platformTimeMs : lastQuestion?.platformTimeMs;
+        return merchantAnswer(scope.messages,since);
+      };
+      const skipAnswered = () => {
+        const answer=alreadyAnswered();
+        const last=sourceMessages(scope).findLast(m=>m.isCustomerText);
+        if (last && answer) deps.store.noteMerchantAnswer(scope.accountId,row.uid,last.nativeId,answer.platformTimeMs);
+        return {skipped:true,reason:'reply_already_present'};
+      };
+      const clickAnswered = () => merchantAnswer(scope.messages,currentNativeClick?.platformTimeMs);
+      const needsClickAck = () => cardClickedToday && !serviceOnly() && !clickAnswered() &&
+        !sourceMessages(scope).some(m=>m.isCustomerText && m.platformTimeMs>currentNativeClick?.platformTimeMs);
+      const earliest = afterTakeover ?? minSource;
+      if (Number.isFinite(earliest) && sourceAt() < earliest) throw new Error('target_message_dom_not_hydrated');
+      recovery.source = sourceAt();
+      if (afterTakeover === null && ((!contactOnly && !alreadyAnswered()) || needsClickAck())) {
+        const source = sourceAt();
+        const mode = await route.sender.enterHumanMode(scope,source);
+        // The platform can replace the conversation during takeover. No intent exists yet.
+        if (mode?.clicked) return processSelectedRow(row, {contactOnly,liveSinceMs,afterTakeover:source}, recovery);
+      }
 
       let cardClickAck=null;
       const acknowledgeCardClick = async () => {
@@ -362,7 +413,8 @@ export function createOrchestrator(deps) {
       };
       const firstContacts=preExcluded?{handled:null,contacts:[]}:await observeContacts(scope);
       refreshContactEvidence();
-      if (cardClickedToday && !preExcluded) {
+      if (cardClickedToday && !preExcluded && (serviceOnly() || needsClickAck())) {
+        recovery.canRetry = false;
         const skipped = await acknowledgeCardClick();
         if (skipped) return skipped;
       }
@@ -372,6 +424,8 @@ export function createOrchestrator(deps) {
       }
       if (!serviceOnly() && priorState === ConversationState.CONTACT_OBTAINED) return contactHandoff;
       if (contactOnly) return contactKnown ? contactHandoff : { state: 'no_contact' };
+      if (cardClickAck && !sourceMessages(scope).some(m=>m.isCustomerText))
+        return {state:ConversationState.WAITING_CONTACT,cardClickAck};
 
       let turn = null;
       const observedInboundIds=new Set();
@@ -441,6 +495,7 @@ export function createOrchestrator(deps) {
             platform_time_source:overduePlatformTimeMs===null?'unknown':'sidebar_time',platform_time_text:row.time||null}});
       }
       if (!turn) return { state: 'no_customer_message' };
+      if (alreadyAnswered()) return skipAnswered();
       let probeAtMs=Math.min(turn?.quietUntilMs ?? 0,clock()+250);
       while (turn && probeAtMs > clock()) {
         await sleep(probeAtMs - clock());
@@ -472,6 +527,7 @@ export function createOrchestrator(deps) {
       if (laterContacts.handled && (!contactKnown || laterContacts.handled.state !== ConversationState.CONTACT_OBTAINED)) return laterContacts.handled;
       if (serviceOnly() && (scopeBehindSidebar() || !eligibleMessages().length)) return noContactQuestion();
       if (!turn) return { state: 'no_turn' };
+      if (alreadyAnswered()) return skipAnswered();
       if(!sourceTimeEligible(turn.openedAtMs))return {state:'outside_inbound_reply_window',skipped:true};
       // A duplicate can be handed to a person before any send was attempted.
       if (turn.state === ConversationState.NEEDS_HUMAN ||
@@ -479,7 +535,7 @@ export function createOrchestrator(deps) {
       if (turn.attemptCount >= 3) return { state: turn.state, reason: 'turn_attempt_limit_reached' };
       const priorTurnIntents = turn.attemptCount > 0 ? deps.store.listIntents(turn.turnId) : [];
       if (pendingTurns.has(turn.turnId) || priorTurnIntents.some(intent => intent.content !== CARD_CLICK_ACK_TEXT &&
-          (['sending','uncertain'].includes(intent.state) || (serviceOnly() && intent.kind === 'text')))) {
+          (['prepared','sending','uncertain'].includes(intent.state) || (serviceOnly() && intent.kind === 'text')))) {
         return { state: turn.state, skipped: 'existing_unresolved_submission' };
       }
 
@@ -501,11 +557,15 @@ export function createOrchestrator(deps) {
         return { state: outcome, needsHuman: reply.needsHuman };
       }
 
+      recovery.canRetry = false;
       let textIntent;
       try { textIntent = deps.store.createIntent({ turnId: turn.turnId, kind: 'text', content: reply.text }); }
       catch (error) {
         if (error?.message !== 'duplicate_outbound_content') throw error;
-        if (!contactKnown) deps.store.setConversationState(scope.accountId, scope.conversationId, ConversationState.NEEDS_HUMAN);
+        if (!contactKnown) {
+          deps.store.markDuplicateHold(turn);
+          deps.store.setConversationState(scope.accountId, scope.conversationId, ConversationState.NEEDS_HUMAN);
+        }
         deps.store.setTurnState(turn.turnId, ConversationState.NEEDS_HUMAN);
         await enqueue({ kind: 'needs_operator', accountId: scope.accountId, conversationId: scope.conversationId,
           customer: scope.nickname || row.uid, need: turn.inboundTexts.at(-1) || row.preview || '新消息', contact: '暂未取得',
@@ -560,13 +620,21 @@ export function createOrchestrator(deps) {
         const outsideWindow = pairOutsideWindow || textResult.state === 'outside_reply_hours' || cardResult?.state === 'outside_reply_hours';
 
         const timingFailed = (textResult.state === 'sent' && textResult.withinThreeSeconds === false) || (cardResult?.state === 'sent' && cardResult.withinThreeSeconds === false);
-        const nextState = reply.needsHuman || sendUncertain || outsideWindow || timingFailed ? ConversationState.NEEDS_HUMAN :
+        const notSubmitted = textResult.state === 'failed' || cardResult?.state === 'failed';
+        const superseded = [textResult,cardResult].some(r=>r?.reason==='reply_already_present');
+        const nextState = superseded && !sendUncertain && !timingFailed && !outsideWindow ? ConversationState.WAITING_CONTACT :
+          reply.needsHuman || sendUncertain || outsideWindow || timingFailed || notSubmitted ? ConversationState.NEEDS_HUMAN :
           reply.nextState===ConversationState.STOPPED ? ConversationState.STOPPED : contactKnown ? ConversationState.CONTACT_OBTAINED : ConversationState.WAITING_CONTACT;
         setOutcome(nextState, deferred);
-        if (timingFailed && !sendUncertain) {
+        if (notSubmitted && !sendUncertain && !superseded && !outsideWindow) {
+          const completed=textResult.state==='sent'?'文字已确认，名片未点击发送':'文字未点击发送';
+          await notifyBlocked({kind:'send_failed',accountId:scope.accountId,conversationId:scope.conversationId,
+            customer:scope.nickname||row.uid,need:turn.inboundTexts.at(-1)||'新客户进线',
+            completed,next:'请查看原对话。已处理的不用再发。'});
+        } else if (timingFailed && !sendUncertain) {
           await enqueue({ kind: 'needs_operator', accountId: scope.accountId, conversationId: scope.conversationId,
             customer: scope.nickname || row.uid, need: (turn.inboundTexts.at(-1)||'新客户进线'), contact: '暂未取得',
-            completed: cardIntent ? '文字和卡片已发出，但未在3秒内完成平台落库' : '文字已发出，但未在3秒内完成平台落库', next: '请检查客户是否已经看到', details: { customerText: (turn.inboundTexts.at(-1)||'新客户进线'), text: textResult, card: cardResult } });
+            completed: cardResult?.state==='sent' ? '文字和卡片已发出，但未在3秒内完成平台落库' : '文字已发出，但未在3秒内完成平台落库', next: '请检查客户是否已经看到', details: { customerText: (turn.inboundTexts.at(-1)||'新客户进线'), text: textResult, card: cardResult } });
         } else if (sendUncertain) {
           await notifyBlocked({ kind: 'send_failed', accountId: scope.accountId, conversationId: scope.conversationId,
             customer: scope.nickname || row.uid, need: (turn.inboundTexts.at(-1)||'新客户进线'), contact: '暂未取得',
@@ -583,7 +651,6 @@ export function createOrchestrator(deps) {
         return { state: 'submitted', turn, reply };
       }
       return await finish(sent);
-    } finally { busyObservation = null; state.processing = false; }
   }
 
   async function takeoverRows(sourceRows, { maxRows = Infinity, requireMarked = true } = {}) {
@@ -620,7 +687,7 @@ export function createOrchestrator(deps) {
   }
 
   async function sweepVisibleOverdue({ maxRows = Infinity, contactScan = true, processToday = false } = {}) {
-    const sidebar = await deps.readSidebar({fullScan:true});const window=replyWindow();if(!window.allowed){state.baselineReady=true;state.lastWindowAllowed=false;state.sourceRechecks.clear();setBaseline(sidebar.rows||[]);return {processed:0,results:[],takeover:{processed:0,failed:[]},failed:[],successfulRead:true,reply_window:window};}state.lastWindowAllowed=true;
+    const sidebar = await deps.readSidebar({fullScan:true});const window=replyWindow();if(!window.allowed){state.baselineReady=true;state.lastWindowAllowed=false;replyRetries.clear();state.takeoverRetryAt.clear();state.sourceRechecks.clear();setBaseline(sidebar.rows||[]);return {processed:0,results:[],takeover:{processed:0,failed:[]},failed:[],successfulRead:true,reply_window:window};}state.lastWindowAllowed=true;
     const heldStates=new Set([ConversationState.NEEDS_HUMAN,ConversationState.SEND_BLOCKED,ConversationState.CONTACT_OBTAINED,ConversationState.STOPPED]);
     const rows = (sidebar.rows || []).filter(row => row.needsReply === true
       ? rowReplyEligible(row)
@@ -628,9 +695,11 @@ export function createOrchestrator(deps) {
       .filter(row => {
         const conversation = deps.store.getConversation(deps.accountId,row.uid);
         const current = conversation?.state;
-        return !heldStates.has(current) || (row.needsReply === true &&
-          (current === ConversationState.CONTACT_OBTAINED ||
-           (processToday && !/对方已点击你的企业微信联系卡/.test(row.preview || '') && heldWithoutSubmission(conversation))));
+        if (!heldStates.has(current)) return true;
+        if (current === ConversationState.CONTACT_OBTAINED) return row.needsReply === true;
+        if (!processToday || /对方已点击你的企业微信联系卡/.test(row.preview || '')) return false;
+        const held=heldWithoutSubmission(conversation);
+        return !!held && (row.needsReply === true || deps.store.hasDuplicateHold(held));
       })
       .slice(0, Math.max(0, maxRows));
     const results = [], failuresByUid = new Map(), overdueUids=new Set();
@@ -657,7 +726,7 @@ export function createOrchestrator(deps) {
       try { const result=await processRow(row,{contactOnly:true});completeContactCheck(row);if(result.state===ConversationState.CONTACT_OBTAINED)results.push({uid:row.uid,...result}); }
       catch(error){deferContact(row);recordFailure(row,error,'contact_scan_failed');await notifyFailure(row,error,'contact_scan_failed');}
     }
-    const takeover = await takeoverRows((sidebar.rows||[]).filter(rowReplyEligible), { maxRows });
+    const takeover = await takeoverRows((sidebar.rows||[]).filter(row=>rowReplyEligible(row)&&!replyRetries.has(row.uid)), { maxRows });
     for (const failure of takeover.failed) recordFailure({ uid: failure.uid }, new Error(failure.error), 'human_takeover_failed');
     state.baselineReady = true;
     setBaseline(sidebar.rows||[]);
@@ -668,13 +737,15 @@ export function createOrchestrator(deps) {
     const liveSinceMs = lastPollStartedAt, started = clock();
     const sidebar = await deps.readSidebar();const window=replyWindow();
     lastPollStartedAt = started;
-    if(!window.allowed){state.baselineReady=true;state.lastWindowAllowed=false;state.sourceRechecks.clear();setBaseline(sidebar.rows||[]);return {processed:0,failed:[],successfulRead:true,reply_window:window};}
+    if(!window.allowed){state.baselineReady=true;state.lastWindowAllowed=false;replyRetries.clear();state.takeoverRetryAt.clear();state.sourceRechecks.clear();setBaseline(sidebar.rows||[]);return {processed:0,failed:[],successfulRead:true,reply_window:window};}
     if(state.lastWindowAllowed===false)state.lastWindowAllowed=true;
     if (!state.baselineReady) return sweepVisibleOverdue();
     const failed=[];
     const candidates=(sidebar.rows||[]).filter(row=>{
       if(!rowReplyEligible(row))return false;
-      if(state.takeoverRetryAt.has(row.uid))return false;
+      const retry=replyRetries.get(row.uid);
+      if(retry)return retry.key!==liveRowKey(row)||clock()>=retry.at;
+      if(state.takeoverRetryAt.has(row.uid)&&state.seen.get(row.uid)===fingerprint(row))return false;
       if(sourceRecheckFor(row))return sourceRecheckDue(row);
       const serialized=fingerprint(row);
       if(!state.seen.has(row.uid) || state.seen.get(row.uid)!==serialized)return true;
@@ -685,16 +756,16 @@ export function createOrchestrator(deps) {
     });
     for (const row of candidates) {
       try {
-        const since = sourceRecheckFor(row)?.liveSinceMs ?? liveSinceMs;
-        const result=recordSourceResult(row,await processRow(row,{liveSinceMs:since}));
+        const retry=replyRetries.get(row.uid);
+        const same=retry && retry.key===liveRowKey(row);
+        const since = same ? retry.since : sourceRecheckFor(row)?.liveSinceMs ?? liveSinceMs;
+        const result=recordSourceResult(row,await processRow(row,{liveSinceMs:since,minSource:same?retry.source:null}));
         state.seen.set(row.uid,fingerprint(row));
         if(row.needsReply===true)state.replyCheckAt.set(row.uid,clock()+1000);
         if (result.skipped) continue;
         return { processed: 1, result: { uid: row.uid, ...result }, failed, successfulRead: true, reply_window:window };
       } catch (error) {
-        if(isTransientTakeoverError(error)){
-          state.seen.set(row.uid,fingerprint(row));state.takeoverRetryAt.set(row.uid,clock()+1000);continue;
-        }
+        state.seen.set(row.uid,fingerprint(row));
         failed.push({ uid: row.uid, error: error?.message || 'row_failed' });try{await enqueue({kind:'needs_operator',accountId:deps.accountId,conversationId:row.uid,customer:row.nickname||'当前客户',need:row.preview||'新消息',contact:'自动接待失败',completed:'本轮没有完成客户操作',next:'请人工查看这个客户',details:{phase:'poll_row_failed',error:String(error?.message||'row_failed').slice(0,160)}});}catch{}
       }
     }
@@ -704,7 +775,7 @@ export function createOrchestrator(deps) {
       for(const failure of takeover.failed)failed.push({uid:failure.uid,error:failure.error});
       if(takeover.processed)return{processed:takeover.processed,takeover,failed,successfulRead:true,reply_window:window};
     }
-    const allRows=(sidebar.rows||[]).filter(row=>rowReplyEligible(row)&&isTodaySidebarTime(row.time,clock())&&contactReady(row));
+    const allRows=(sidebar.rows||[]).filter(row=>rowReplyEligible(row)&&!replyRetries.has(row.uid)&&isTodaySidebarTime(row.time,clock())&&contactReady(row));
     if(allRows.length && clock()>=state.nextContactScanAt){const row=allRows[state.contactCursor++%allRows.length];state.nextContactScanAt=clock()+1000;try{const result=await processRow(row,{contactOnly:true});completeContactCheck(row);return {processed:result.state===ConversationState.CONTACT_OBTAINED?1:0,contact_scan:result, failed, successfulRead:true,reply_window:window};}catch(error){deferContact(row);failed.push({uid:row.uid,error:error?.message||'contact_scan_failed'});try{await enqueue({kind:'needs_operator',accountId:deps.accountId,conversationId:row.uid,customer:row.nickname||'当前客户',need:row.preview||'新消息',contact:'自动接待失败',completed:'本轮没有完成客户操作',next:'请人工查看这个客户',details:{phase:'poll_contact_scan_failed',error:String(error?.message||'contact_scan_failed').slice(0,160)}});}catch{}}}
     return { processed: 0, failed, successfulRead: true, reply_window:window };
   }

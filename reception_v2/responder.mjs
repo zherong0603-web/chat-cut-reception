@@ -1,5 +1,5 @@
 import crypto from 'node:crypto';
-import { ConversationState } from './domain.mjs';
+import { ConversationState, normalizeText } from './domain.mjs';
 
 const regionWords = ['美国', '墨西哥', '日本', '英国', '德国', '法国', '加拿大', '澳大利亚', '欧洲'];
 const refusalPattern = /(?:不用了|不需要(?:了)?|没(?:有)?需求|不感兴趣|不要再联系|别再联系|别发消息|别烦我|停止联系)/;
@@ -21,27 +21,33 @@ function customerContext(customerText, history) {
   return [...new Set(values.filter(Boolean))].join('\n');
 }
 
-function isPersonalShipping(text, facts, history) {
+function shoppingIntent(text, facts, history) {
   const context=customerContext(text,history);
-  if((facts.unsupported_services||[]).some(value=>context.includes(value)))return true;
+  if((facts.unsupported_services||[]).some(value=>context.includes(value)))return 'personal_shipping';
   if (/(?:个人|私人).{0,8}(?:快递|寄件|邮寄|包裹|转运|代购)/.test(context) ||
-      /代购.{0,20}(?:转运|寄|发|邮寄)/.test(context)) return true;
-  // Use only the buyer's adjacent message for a split shopping request.
-  const last = text.trim();
-  const previous = (history || []).filter(m => m?.isCustomerText && m.text?.trim() &&
-    !last.split('\n').includes(m.text.trim())).at(-1)?.text || '';
+      /代购.{0,20}(?:转运|寄|发|邮寄)/.test(context)) return 'personal_shipping';
+  const last=text.trim();
+  const lines=last.split('\n');
+  const customer=(history||[]).filter(m=>m?.isCustomerText && m.text?.trim());
+  const latest=customer.at(-1)?.platformTimeMs;
+  const previous=customer.filter(m=>!lines.includes(m.text.trim()) &&
+    (!Number.isFinite(latest)||!Number.isFinite(m.platformTimeMs)||latest-m.platformTimeMs<=300000))
+    .slice(-2).map(m=>m.text.trim()).join('\n');
   const shipping = /(?:寄|邮|转寄|转运|发|代收|送)\s*(?:(?:回到?|到|往|至)?\s*(?:中国|国内)|回国(?!外|际|内|家))/;
-  const shopping = value => /ebay|亚马逊|amazon|海淘|网购|购物|网站|电商|平台/i.test(value)
+  const shopping = value => /ebay|亚马逊|amazon|海淘|网购|购物|官网|网站|电商|平台|美国|国外|海外/i.test(value)
     && /购物|下单|买|代收|海淘|网购/.test(value);
   const adjacent = previous + '\n' + last;
-  if (/(?:不想|无需|不用|不要|不需要|不必|不打算|不考虑).{0,8}(?:寄|邮|运|送|发|代收)/.test(last))return false;
+  if (/(?:不想|无需|不用|不要|不需要|不必|不打算|不考虑).{0,8}(?:寄|邮|运|送|发|代收)/.test(last))return null;
   const commercialOrder = /整柜|备货|一件代发|批量|退货|退件|仓库地址|买家下单|批发|统一寄回|采购|客户的?订单|店铺订单/;
   const seller = /我们公司|我司|本公司|(?:我是|我们是|从事|经营|开|做|我的).{0,12}(?:卖家|商家|电商|店铺|店主)|(?:平台|ebay|亚马逊|跨境|电商)\s*(?:卖家|商家|店主)/i;
-  if (commercialOrder.test(adjacent) || seller.test(adjacent))return false;
-  if (shipping.test(last) && shopping(adjacent))return true;
-  return /不寄(?:到)?(?:中国|国内)/.test(previous) && /(?:可以|能).{0,8}(?:操作|处理|寄)/.test(last);
+  if (commercialOrder.test(adjacent) || seller.test(adjacent))return null;
+  if (shipping.test(last) && shopping(adjacent))return 'personal_shipping';
+  if (/不寄(?:到)?(?:中国|国内)/.test(previous) && /(?:可以|能).{0,8}(?:操作|处理|寄)/.test(last))
+    return 'personal_shipping';
+  if (shopping(adjacent) && /买了|想买|我.{0,12}买|海淘|网购|不直邮/.test(adjacent) &&
+      !/美国本地|寄国外|寄国际/.test(last))return 'buyer_pending';
+  return null;
 }
-
 
 const peerProfilePattern = /(?:全美.{0,8}提柜.{0,8}卡派|提柜.{0,8}卡派|尾程.{0,8}提拆派|尾程服务|货代|国际物流|跨境物流|海外仓服务|海外仓|供应链管理|供应链公司|物流公司|logistics|freight\s*forward(?:er|ing)|overseas\s*warehouse|supply\s*chain)/i;
 const peerProviderPattern = /(?:我是|我们是|我司|我们公司)(?:做|提供|主营)[^，。；,;\n]{0,28}(?:货代|国际物流|跨境物流|海外仓服务|供应链|物流服务|尾程提拆派|尾程派送服务|卡派服务|清关服务)/i;
@@ -83,7 +89,8 @@ export function classifyIntent({ customerText, facts, history = [], nickname = '
   if (isUnsupportedBusiness(context)) return { kind: 'unsupported_business', confidence: 1 };
   if (text.split('\n').some(line => supportWaitingPattern.test(line.trim()))) return { kind: 'support_waiting', confidence: 1 };
   if (isContactAdded(text)) return { kind: 'contact_added', confidence: 1 };
-  if (isPersonalShipping(text, facts, history)) return { kind: 'personal_shipping', confidence: 1 };
+  const buyer=shoppingIntent(text,facts,history);
+  if (buyer) return {kind:buyer,confidence:1};
   if (isIdentityQuestion(text)) return { kind: 'identity', confidence: 1 };
   if (pricePattern.test(text)) return { kind: 'price', confidence: 0.95 };
   if (contactPattern.test(text)) return { kind: 'contact', confidence: 0.9 };
@@ -135,6 +142,11 @@ export function composeReply({ customerText, facts, conversationId, avoidTexts =
   if (intent.kind === 'unsupported_business') return {
     text: '抱歉，找货盘、个人转运/快递、自发货、移仓换标、其他仓退货及自发货退件我们都不接，感谢理解。', nextState: ConversationState.STOPPED, needsHuman: false, offerCard: false, intent,
   };
+  if (intent.kind === 'buyer_pending') {
+    const clarify='您是自己网购转寄，还是店铺备货发货呢？';
+    return {text:avoidTexts.includes(clarify)?'':clarify, nextState:ConversationState.CHATTING,
+      needsHuman:false, offerCard:false, intent};
+  }
   if (intent.kind === 'personal_shipping') return {
     text: '抱歉，我们不做个人快递和个人转运。',
     nextState: ConversationState.STOPPED, needsHuman: false, offerCard: false, intent,
@@ -150,7 +162,15 @@ export function composeReply({ customerText, facts, conversationId, avoidTexts =
     nextState: ConversationState.CHATTING, needsHuman: false, offerCard: false, intent,
   };
 
-  const unique=(value,alternate)=>{const avoided=new Set(avoidTexts.map(item=>String(item).normalize('NFC').replace(/\s+/g,' ').trim()));return avoided.has(value)?alternate:value;};
+  const avoided=new Set(avoidTexts.map(normalizeText));
+  const locationQuestion=/在哪|地址|仓库位置|哪(?:个|些)?城市|仓点/.test(text);
+  const unique=(...choices)=>{
+    if(locationQuestion)choices.push('您想了解哪个国家的仓库位置？');
+    if (/[?？]|请问|能否|如何|多少|怎么|哪里|吗$/.test(text))
+      choices.push('您主要想了解仓储、配送，还是一件代发呢？');
+    // If all safe replies were used, retain the existing duplicate hold.
+    return choices.find(choice=>!avoided.has(normalizeText(choice))) ?? choices[0];
+  };
   const offerCard = !declinesWeCom.test(original) && channel === 'wecom' && !contactKnown && !sidebarLeadOnly && !wecomAdded && wecomCardState === 'available';
   if (intent.kind === 'identity') return {
     text: unique('我是这边的智能接待，先帮您了解需求，复杂情况会交给同事继续跟您确认。','我是这边的智能接待，有复杂问题会转给同事继续跟进。'),
@@ -207,6 +227,9 @@ export function composeReply({ customerText, facts, conversationId, avoidTexts =
       needsHuman: false, offerCard, intent };
   }
 
+  if (locationQuestion && intent.kind!=='price' && !['available','sent'].includes(wecomCardState))
+    return {text:unique('您想了解哪个城市的仓库？','方便说下目的地吗？这样可以确认附近的仓点。'),
+      offerCard:false,nextState:ConversationState.CHATTING,needsHuman:false,intent};
   const opening = intent.kind === 'price' && region ? `${warehouse}的费用要看您需要哪项服务。` :
     knownService ? `${region ? warehouse : '我们'}支持${service}。` :
     region && !unknownRegion && /有.{0,6}仓|海外仓|也有仓/.test(text) && intent.kind !== 'price' ? `有的，我们也做${region}海外仓。` : '';

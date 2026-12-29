@@ -79,7 +79,7 @@ function withStore(t){
  const db=new DatabaseSync(':memory:');
  t.after(()=>db.close());
  db.exec(`
- CREATE TABLE events(account_id,conversation_id,event_id,type,platform_time_ms,detected_at_ms);
+ CREATE TABLE events(account_id,conversation_id,event_id,type,platform_time_ms,detected_at_ms,evidence_json TEXT DEFAULT '{}');
  CREATE TABLE turns(account_id,conversation_id,turn_id);
  CREATE TABLE turn_inbound_events(event_id,turn_id,text);
  CREATE TABLE conversations(account_id,conversation_id,nickname,state);
@@ -92,7 +92,7 @@ function withStore(t){
  let n=0;
  const event=(who,type,at,text,seen=at)=>{
    const id=String(++n);
-   db.prepare('INSERT INTO events VALUES(?,?,?,?,?,?)').run(a.accountId,who,id,type,at,seen);
+   db.prepare('INSERT INTO events (account_id,conversation_id,event_id,type,platform_time_ms,detected_at_ms) VALUES(?,?,?,?,?,?)').run(a.accountId,who,id,type,at,seen);
    db.prepare('INSERT INTO turns VALUES(?,?,?)').run(a.accountId,who,id);
    db.prepare('INSERT INTO turn_inbound_events VALUES(?,?,?)').run(id,id,text);
    return id;
@@ -254,4 +254,13 @@ test('a question after shift end does not suppress earlier unresolved work',t=>{
  event(uid,'CUSTOMER_MESSAGE',sample.end-1,'报价',sample.end+3);
  event(uid,'CUSTOMER_MESSAGE',sample.end,'在哪',sample.end+4);
  assert.deepEqual(read({...sample,final:true}).tasks.map(x=>x.uid),[uid]);
+});
+test('visible merchant response prevents duplicate manual work but is not an automatic send receipt',t=>{
+ const {db,event,uid,read}=withStore(t);
+ const id=event(uid,'CUSTOMER_MESSAGE',sample.start,'美国仓费用');
+ db.prepare('UPDATE events SET evidence_json=? WHERE event_id=?').run(JSON.stringify({merchant_reply_at_ms:sample.start+500}),id);
+ const {tasks,confirmed,opened}=read();
+ assert.equal(opened,1);
+ assert.equal(confirmed,0);
+ assert.equal(tasks.length,0);
 });

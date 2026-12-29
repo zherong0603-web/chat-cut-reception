@@ -258,3 +258,47 @@ test('only an active, hydrated and scoped thread avoids the repeated click',asyn
     assert.equal(checked,1);
   }
 });
+
+function sendControls(calls,{enabled=true,throws=false}={}){
+ const button={count:async()=>1,isEnabled:async()=>enabled,click:async()=>{calls.push('click');if(throws)throw Error('timeout')}};
+ const card={locator(){return this},count:async()=>1,hover:async()=>{},getByRole:()=>button};
+ const title={filter(){return this},count:async()=>1,locator:()=>card};
+ const root={count:async()=>1,locator:selector=>selector.includes('bottom-bar')?{filter:()=>button}:title};
+ return {locator:selector=>selector==='#walle-ad'?{filter:()=>root}:{}};
+}
+for(const command of ['clickPreparedWeComCard','clickConfiguredTextSend'])test(command+' records submission only at the last native click boundary',async()=>{
+ const run=(await import('../browser.mjs'))[command];
+ const calls=[];
+ const submit=opts=>run({page:sendControls(calls,opts),scope,beforeClick:()=>calls.push('begin')});
+ await assert.rejects(submit({enabled:false}));
+ assert.deepEqual(calls,[]);
+ await assert.rejects(submit({throws:true}),/timeout/);
+ assert.deepEqual(calls,['begin','click']);
+});
+for(const command of ['clickPreparedWeComCard','clickConfiguredTextSend'])test(command+' stops if a person intervenes during preparation',async()=>{
+ const run=(await import('../browser.mjs'))[command];
+ const calls=[];
+ const question={nativeId:'q',direction:'left',type:'TEXT',platformTimeMs:1000,isCustomerText:true,text:'报价'};
+ const reply={nativeId:'r',direction:'right',type:'TEXT',platformTimeMs:1010,text:'这个客户我来接'};
+ const invoke=messages=>run({page:sendControls(calls),scope:{...scope,messages:[question]},sourcePlatformTimeMs:1000,
+   readLatest:async()=>({...scope,messages}),beforeClick:()=>calls.push('begin')});
+ await assert.rejects(invoke([question,reply]),/reply_already_present/);
+ assert.deepEqual(calls,[]);
+ await invoke([question,{...reply,system:true}]);
+ assert.deepEqual(calls,['begin','click']);
+});
+for(const change of ['draft','mode'])test('final review catches a '+change+' change during the last conversation read',async()=>{
+ const {clickConfiguredTextSend}=await import('../browser.mjs');
+ let changed=false;
+ const calls=[];
+ const button={count:async()=>1,isEnabled:async()=>true,click:async()=>calls.push('click')};
+ const input={count:async()=>1,inputValue:async()=>changed&&change==='draft'?'人工草稿':'程序文案'};
+ const root={count:async()=>1,locator:selector=>({filter:()=>selector.includes('textarea')?input:button})};
+ const page={locator:s=>s==='#walle-ad'?{filter:()=>root}:{}};
+ const active={...scope,messages:[{nativeId:'q',isCustomerText:true,platformTimeMs:1000}]};
+ await assert.rejects(clickConfiguredTextSend({page,scope:active,sourcePlatformTimeMs:1000,
+   assertActive:async()=>({inputReady:true,manual:!(changed&&change==='mode')}),
+   readLatest:async()=>{changed=true;return active},expectedText:'程序文案',beforeClick:()=>calls.push('begin')}),
+   change==='draft'?/draft_changed/:/manual_mode_required/);
+ assert.deepEqual(calls,[]);
+});

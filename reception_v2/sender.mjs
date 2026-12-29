@@ -172,26 +172,55 @@ export function createSender({ store, browser, accountId = null, card = DEFAULT_
     return mode;
   }
 
+  // Only the native adapter signals the exact handoff to button.click().
+  // Older adapters cannot prove that a throwing call did not reach the platform.
+  function submission(intentId) {
+    const guarded=browser.supportsClickBoundary?.()===true;
+    let at=null;
+    const begin=()=>{
+      if(at!==null)throw new Error('duplicate_click');
+      const stamp=now();
+      store.markSending(intentId,stamp);
+      at=stamp;
+    };
+    if(!guarded)begin();
+    return {guarded,begin:guarded?begin:undefined,get at(){return at;}};
+  }
+
+  async function discardDraft(scope,intent) {
+    try { await browser.discardOwnDraft?.(scope,intent.content); }
+    catch { /* Never change another draft when scope or page identity is lost. */ }
+  }
+
+  function notClicked(id,error) {
+    const reason=isOutsideReplyWindow(error)?outsideFailureReason(error):isPlatformBlock(error)?'platform_blocked':
+      error?.message==='reply_already_present'?'reply_already_present':'not_clicked';
+    return {state:isOutsideReplyWindow(error)?'outside_reply_hours':isPlatformBlock(error)?'send_blocked':'failed',
+      reason,intent:store.markFailed(id,reason)};
+  }
+
   async function sendText(intentId, scope, sourcePlatformTimeMs, { deferReceipt = false } = {}) {
     const intent = store.getIntent(intentId);
     if (!['text', 'contact_fallback'].includes(intent.kind) || intent.state !== OutboxState.PREPARED) throw new Error('intent_not_prepared');
     assertIntentScope(intent, scope);
     if (containsPrivateContact(intent.content)) return blockContact(intentId);
-    try{assertReplyWindow(sourcePlatformTimeMs);}catch(error){if(isOutsideReplyWindow(error))return {state:'outside_reply_hours',intent:store.markFailed(intentId,outsideFailureReason(error))};throw error;}
-    await assertSafeMode(scope);
-    try{assertReplyWindow(sourcePlatformTimeMs);}catch(error){if(isOutsideReplyWindow(error))return {state:'outside_reply_hours',intent:store.markFailed(intentId,outsideFailureReason(error))};throw error;}
-    try { await browser.fillText(scope, intent.content,sourcePlatformTimeMs); }
-    catch (error) {
-      if(isOutsideReplyWindow(error))return {state:'outside_reply_hours',intent:store.markFailed(intentId,outsideFailureReason(error))};
-      if (isPlatformBlock(error)) return { state: 'send_blocked', intent: store.markFailed(intentId, 'platform_blocked') };
-      throw error;
-    }
-    await assertSafeMode(scope);
-    try{assertReplyWindow(sourcePlatformTimeMs);}catch(error){if(isOutsideReplyWindow(error))return {state:'outside_reply_hours',intent:store.markFailed(intentId,outsideFailureReason(error))};throw error;}
-    const startedAtMs = now();
-    store.markSending(intentId, startedAtMs);
     try {
-      await browser.clickTextSend(scope,sourcePlatformTimeMs);
+      assertReplyWindow(sourcePlatformTimeMs);
+      await assertSafeMode(scope);
+      assertReplyWindow(sourcePlatformTimeMs);
+      await browser.fillText(scope,intent.content,sourcePlatformTimeMs);
+      await assertSafeMode(scope);
+      assertReplyWindow(sourcePlatformTimeMs);
+    } catch (error) {
+      if (!browser.supportsClickBoundary?.() && !isOutsideReplyWindow(error) && !isPlatformBlock(error)) throw error;
+      await discardDraft(scope,intent);
+      return notClicked(intentId,error);
+    }
+    const click=submission(intentId);
+    try {
+      await browser.clickTextSend(scope,sourcePlatformTimeMs,click.begin);
+      const startedAtMs=click.at;
+      if(startedAtMs===null)throw new Error('missing_click_boundary');
       const receiptBudgetDeadlineMs=now()+2000;
       if (deferReceipt) return { state: 'submitted',
         settlement: settleWithoutNavigation(intentId, scope, sourcePlatformTimeMs, startedAtMs, intentId, receiptBudgetDeadlineMs) };
@@ -199,6 +228,8 @@ export function createSender({ store, browser, accountId = null, card = DEFAULT_
       const initial = await finalize(intentId, scope, sourcePlatformTimeMs, receipt, startedAtMs);
       return await retryVerification(intentId, scope, sourcePlatformTimeMs, startedAtMs, initial,receiptBudgetDeadlineMs);
     } catch (error) {
+      if(click.at===null){await discardDraft(scope,intent);return notClicked(intentId,error);}
+      if(click.guarded)return {state:'uncertain',intent:store.markUncertain(intentId,{error:'click_result_unknown'})};
       if(isOutsideReplyWindow(error))return {state:'outside_reply_hours',intent:store.markFailed(intentId,outsideFailureReason(error))};
       if (isPlatformBlock(error)) return { state: 'send_blocked', intent: store.markFailed(intentId, 'platform_blocked') };
       return { state: 'uncertain', intent: store.markUncertain(intentId, { error: error?.message || 'send_error' }) };
@@ -210,18 +241,26 @@ export function createSender({ store, browser, accountId = null, card = DEFAULT_
     if (intent.kind !== 'card' || intent.state !== OutboxState.PREPARED) throw new Error('intent_not_prepared');
     assertIntentScope(intent, scope);
     if (!allowedCard) return blockContact(intentId);
-    try{assertReplyWindow(sourcePlatformTimeMs);}catch(error){if(isOutsideReplyWindow(error))return {state:'outside_reply_hours',intent:store.markFailed(intentId,outsideFailureReason(error))};throw error;}
-    await assertSafeMode(scope);
-    try{assertReplyWindow(sourcePlatformTimeMs);}catch(error){if(isOutsideReplyWindow(error))return {state:'outside_reply_hours',intent:store.markFailed(intentId,outsideFailureReason(error))};throw error;}
-    const startedAtMs = now();
-    store.markSending(intentId, startedAtMs);
     try {
-      await browser.sendCard(scope,sourcePlatformTimeMs);
+      assertReplyWindow(sourcePlatformTimeMs);
+      await assertSafeMode(scope);
+      assertReplyWindow(sourcePlatformTimeMs);
+    } catch (error) {
+      if (!browser.supportsClickBoundary?.() && !isOutsideReplyWindow(error) && !isPlatformBlock(error)) throw error;
+      return notClicked(intentId,error);
+    }
+    const click=submission(intentId);
+    try {
+      await browser.sendCard(scope,sourcePlatformTimeMs,click.begin);
+      const startedAtMs=click.at;
+      if(startedAtMs===null)throw new Error('missing_click_boundary');
       const receiptBudgetDeadlineMs=now()+2000;
       const receipt = await browser.waitForReceipt(store.getIntent(intentId), { startedAtMs,receiptGroupId:intentId,receiptBudgetDeadlineMs });
       const initial = await finalize(intentId, scope, sourcePlatformTimeMs, receipt, startedAtMs);
       return await retryVerification(intentId, scope, sourcePlatformTimeMs, startedAtMs, initial,receiptBudgetDeadlineMs);
     } catch (error) {
+      if(click.at===null)return notClicked(intentId,error);
+      if(click.guarded)return {state:'uncertain',intent:store.markUncertain(intentId,{error:'click_result_unknown'})};
       if(isOutsideReplyWindow(error))return {state:'outside_reply_hours',intent:store.markFailed(intentId,outsideFailureReason(error))};
       if (isPlatformBlock(error)) return { state: 'send_blocked', intent: store.markFailed(intentId, 'platform_blocked') };
       return { state: 'uncertain', intent: store.markUncertain(intentId, { error: error?.message || 'send_error' }) };
@@ -237,49 +276,71 @@ export function createSender({ store, browser, accountId = null, card = DEFAULT_
     assertIntentScope(cardIntent, scope);
     if (!textIntent.turnId || textIntent.turnId !== cardIntent.turnId) throw new Error('intent_turn_mismatch');
     if (!allowedCard || containsPrivateContact(textIntent.content)) return blockUnsubmittedPair('private_contact_blocked');
-    try{assertReplyWindow(sourcePlatformTimeMs);}catch(error){if(isOutsideReplyWindow(error)){store.markFailed(textIntentId,outsideFailureReason(error));store.markFailed(cardIntentId,outsideFailureReason(error));return {state:'outside_reply_hours',text:{state:'failed',intent:store.getIntent(textIntentId)},card:{state:'failed',intent:store.getIntent(cardIntentId)},withinTwoSeconds:false,withinThreeSeconds:false};}throw error;}
-    await assertSafeMode(scope);
-    try{assertReplyWindow(sourcePlatformTimeMs);}catch(error){if(isOutsideReplyWindow(error)){store.markFailed(textIntentId,outsideFailureReason(error));store.markFailed(cardIntentId,outsideFailureReason(error));return {state:'outside_reply_hours',text:{state:'failed',intent:store.getIntent(textIntentId)},card:{state:'failed',intent:store.getIntent(cardIntentId)},withinTwoSeconds:false,withinThreeSeconds:false};}throw error;}
     function blockUnsubmittedPair(reason = 'card_preflight_failed') {
       const block = id => ({state:'send_blocked', intent:store.markFailed(id, reason)});
       return {state:'send_blocked', reason, text:block(textIntentId), card:block(cardIntentId),
         withinTwoSeconds:false, withinThreeSeconds:false};
     }
     const usePreparedCard = typeof browser.prepareCard === 'function';
-    if (usePreparedCard) {
-      if (typeof browser.clickPreparedCard !== 'function') return blockUnsubmittedPair();
-      let prepared;
-      try {
-        prepared = await browser.prepareCard(scope, sourcePlatformTimeMs);
-      } catch (error) {
-        if(isOutsideReplyWindow(error)){store.markFailed(textIntentId,outsideFailureReason(error));store.markFailed(cardIntentId,outsideFailureReason(error));return {state:'outside_reply_hours',text:{state:'failed',intent:store.getIntent(textIntentId)},card:{state:'failed',intent:store.getIntent(cardIntentId)},withinTwoSeconds:false,withinThreeSeconds:false};}
-        return blockUnsubmittedPair(isPlatformBlock(error) ? 'platform_blocked' : 'card_preflight_failed');
-      }
-      if (prepared === false || prepared?.ready === false) return blockUnsubmittedPair();
+    try {
+      assertReplyWindow(sourcePlatformTimeMs);
       await assertSafeMode(scope);
-    } else if (!legacyWeCom || typeof browser.clickPreparedCard === 'function' || typeof browser.sendCard !== 'function') {
-      return blockUnsubmittedPair();
+      assertReplyWindow(sourcePlatformTimeMs);
+      if (usePreparedCard) {
+        if (typeof browser.clickPreparedCard !== 'function') return blockUnsubmittedPair();
+        let prepared;
+        try {
+          prepared = await browser.prepareCard(scope, sourcePlatformTimeMs);
+        } catch (error) {
+          if(isOutsideReplyWindow(error))throw error;
+          return blockUnsubmittedPair(isPlatformBlock(error)?'platform_blocked':'card_preflight_failed');
+        }
+        if (prepared === false || prepared?.ready === false) return blockUnsubmittedPair();
+        await assertSafeMode(scope);
+      } else if (!legacyWeCom || typeof browser.clickPreparedCard === 'function' || typeof browser.sendCard !== 'function') {
+        return blockUnsubmittedPair();
+      }
+      assertReplyWindow(sourcePlatformTimeMs);
+      await browser.fillText(scope, textIntent.content,sourcePlatformTimeMs);
+      await assertSafeMode(scope);
+      assertReplyWindow(sourcePlatformTimeMs);
+    } catch(error) {
+      if(!browser.supportsClickBoundary?.() && !isOutsideReplyWindow(error) && !isPlatformBlock(error))throw error;
+      await discardDraft(scope,textIntent);
+      const text=notClicked(textIntentId,error), card=notClicked(cardIntentId,error);
+      return {state:text.state,reason:text.reason,text,card,withinTwoSeconds:false,withinThreeSeconds:false};
     }
-    try{assertReplyWindow(sourcePlatformTimeMs);}catch(error){if(isOutsideReplyWindow(error)){store.markFailed(textIntentId,outsideFailureReason(error));store.markFailed(cardIntentId,outsideFailureReason(error));return {state:'outside_reply_hours',text:{state:'failed',intent:store.getIntent(textIntentId)},card:{state:'failed',intent:store.getIntent(cardIntentId)},withinTwoSeconds:false,withinThreeSeconds:false};}throw error;}
-    try { await browser.fillText(scope, textIntent.content,sourcePlatformTimeMs); }
-    catch (error) {
-      if(isOutsideReplyWindow(error)){store.markFailed(textIntentId,outsideFailureReason(error));store.markFailed(cardIntentId,outsideFailureReason(error));return {state:'outside_reply_hours',text:{state:'failed',intent:store.getIntent(textIntentId)},card:{state:'failed',intent:store.getIntent(cardIntentId)},withinTwoSeconds:false,withinThreeSeconds:false};}
-      if (isPlatformBlock(error)) return { state: 'send_blocked', text: { state: 'send_blocked', intent: store.markFailed(textIntentId, 'platform_blocked') }, card: null };
-      throw error;
-    }
-    await assertSafeMode(scope);
-    try{assertReplyWindow(sourcePlatformTimeMs);}catch(error){if(isOutsideReplyWindow(error)){store.markFailed(textIntentId,outsideFailureReason(error));store.markFailed(cardIntentId,outsideFailureReason(error));return {state:'outside_reply_hours',text:{state:'failed',intent:store.getIntent(textIntentId)},card:{state:'failed',intent:store.getIntent(cardIntentId)},withinTwoSeconds:false,withinThreeSeconds:false};}throw error;}
-    const textStartedAtMs = now(); store.markSending(textIntentId, textStartedAtMs);
-    try { await browser.clickTextSend(scope,sourcePlatformTimeMs); }
-    catch (error) {
+    const textClick=submission(textIntentId);
+    try {
+      await browser.clickTextSend(scope,sourcePlatformTimeMs,textClick.begin);
+      if(textClick.at===null)throw new Error('missing_click_boundary');
+    } catch (error) {
+      if(textClick.at===null){
+        await discardDraft(scope,textIntent);
+        const text=notClicked(textIntentId,error);
+        return {state:text.state,reason:text.reason,text,card:notClicked(cardIntentId,error)};
+      }
+      if(textClick.guarded){
+        const card=notClicked(cardIntentId,null);
+        const text={state:'uncertain',intent:store.markUncertain(textIntentId,{error:'click_result_unknown'})};
+        return {state:text.state,text,card};
+      }
       if(isOutsideReplyWindow(error))return {state:'outside_reply_hours',text:{state:'failed',intent:store.markFailed(textIntentId,outsideFailureReason(error))},card:{state:'failed',intent:store.markFailed(cardIntentId,outsideFailureReason(error))}};
       if (isPlatformBlock(error)) return { state: 'send_blocked', text: { state: 'send_blocked', intent: store.markFailed(textIntentId, 'platform_blocked') }, card: null };
       store.markUncertain(textIntentId, { error: error?.message || 'send_error' });
       return { state: 'uncertain', text: { state: 'uncertain', intent: store.getIntent(textIntentId) }, card: null };
     }
+    const textStartedAtMs=textClick.at;
+    const finishTextAlone=(error)=>{
+      const card=notClicked(cardIntentId,error);
+      const settlement=settleWithoutNavigation(textIntentId,scope,sourcePlatformTimeMs,textStartedAtMs,textIntentId,now()+2000)
+        .then(text=>({state:text.state==='sent'?'partial':'uncertain',text,card,withinTwoSeconds:false,withinThreeSeconds:false}));
+      return deferReceipt?{state:'submitted',settlement}:settlement;
+    };
     try {
       await assertSafeMode(scope);
     } catch (error) {
+      if(textClick.guarded)return finishTextAlone(error);
       const reason = error?.message || 'scope_check_failed_after_text_submit';
       return {
         state: 'uncertain',
@@ -287,16 +348,24 @@ export function createSender({ store, browser, accountId = null, card = DEFAULT_
         card: { state: 'failed', intent: store.markFailed(cardIntentId, reason) },
       };
     }
-    try{assertReplyWindow(sourcePlatformTimeMs);}catch(error){if(!isOutsideReplyWindow(error))throw error;store.markUncertain(textIntentId,{error:'reply_window_closed_after_text_submit'});store.markFailed(cardIntentId,outsideFailureReason(error));return {state:'outside_reply_hours',text:{state:'uncertain',intent:store.getIntent(textIntentId)},card:{state:'failed',intent:store.getIntent(cardIntentId)},withinTwoSeconds:false,withinThreeSeconds:false};}
-    const cardStartedAtMs = now(); store.markSending(cardIntentId, cardStartedAtMs);
-    try { if(usePreparedCard)await browser.clickPreparedCard(scope,sourcePlatformTimeMs);else await browser.sendCard(scope,sourcePlatformTimeMs); }
-    catch (error) {
-      store.markUncertain(textIntentId, { error: 'card_send_failed_after_text_submit' });
-      if(isOutsideReplyWindow(error))return {state:'outside_reply_hours',text:{state:'uncertain',intent:store.getIntent(textIntentId)},card:{state:'failed',intent:store.markFailed(cardIntentId,outsideFailureReason(error))},withinTwoSeconds:false,withinThreeSeconds:false};
-      if (isPlatformBlock(error)) return { state: 'send_blocked', text: { state: 'uncertain', intent: store.getIntent(textIntentId) }, card: { state: 'send_blocked', intent: store.markFailed(cardIntentId, 'platform_blocked') } };
-      store.markUncertain(cardIntentId, { error: error?.message || 'send_error' });
-      return { state: 'uncertain', text: { state: 'uncertain', intent: store.getIntent(textIntentId) }, card: { state: 'uncertain', intent: store.getIntent(cardIntentId) } };
+    try{assertReplyWindow(sourcePlatformTimeMs);}catch(error){if(!isOutsideReplyWindow(error))throw error;if(textClick.guarded)return finishTextAlone(error);store.markUncertain(textIntentId,{error:'reply_window_closed_after_text_submit'});store.markFailed(cardIntentId,outsideFailureReason(error));return {state:'outside_reply_hours',text:{state:'uncertain',intent:store.getIntent(textIntentId)},card:{state:'failed',intent:store.getIntent(cardIntentId)},withinTwoSeconds:false,withinThreeSeconds:false};}
+    const cardClick=submission(cardIntentId);
+    try {
+      if(usePreparedCard)await browser.clickPreparedCard(scope,sourcePlatformTimeMs,cardClick.begin,textIntent.content);
+      else await browser.sendCard(scope,sourcePlatformTimeMs,cardClick.begin,textIntent.content);
+      if(cardClick.at===null)throw new Error('missing_click_boundary');
+    } catch (error) {
+      if(cardClick.at===null)return finishTextAlone(error);
+      if(!cardClick.guarded){
+        store.markUncertain(textIntentId, { error: 'card_send_failed_after_text_submit' });
+        if(isOutsideReplyWindow(error))return {state:'outside_reply_hours',text:{state:'uncertain',intent:store.getIntent(textIntentId)},card:{state:'failed',intent:store.markFailed(cardIntentId,outsideFailureReason(error))},withinTwoSeconds:false,withinThreeSeconds:false};
+        if (isPlatformBlock(error)) return { state: 'send_blocked', text: { state: 'uncertain', intent: store.getIntent(textIntentId) }, card: { state: 'send_blocked', intent: store.markFailed(cardIntentId, 'platform_blocked') } };
+        store.markUncertain(cardIntentId, { error: error?.message || 'send_error' });
+        return { state: 'uncertain', text: { state: 'uncertain', intent: store.getIntent(textIntentId) }, card: { state: 'uncertain', intent: store.getIntent(cardIntentId) } };
+      }
+      // A thrown click can still have reached the platform. Verify both independently.
     }
+    const cardStartedAtMs=cardClick.at;
     const receiptGroupId=`${textIntentId}:${cardIntentId}`,receiptBudgetDeadlineMs=now()+2000;
     if (deferReceipt) {
       const settle = (id, startedAtMs) => settleWithoutNavigation(id, scope, sourcePlatformTimeMs, startedAtMs, receiptGroupId, receiptBudgetDeadlineMs);

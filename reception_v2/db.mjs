@@ -196,6 +196,25 @@ class V2Database {
     return this.getTurn(turnId);
   }
 
+  noteMerchantAnswer(accountId, conversationId, eventId, at) {
+    this.db.prepare(`UPDATE events SET evidence_json=json_set(evidence_json,'$.merchant_reply_at_ms',?)
+      WHERE account_id=? AND conversation_id=? AND type='CUSTOMER_MESSAGE' AND event_id=?
+        AND platform_time_ms<=? AND json_extract(evidence_json,'$.merchant_reply_at_ms') IS NULL`)
+      .run(at,accountId,conversationId,eventId,at);
+  }
+
+  markDuplicateHold(turn) {
+    this.db.prepare(`UPDATE events SET evidence_json=json_set(evidence_json,'$.duplicate_hold',1)
+      WHERE account_id=? AND conversation_id=? AND event_id=?`)
+      .run(turn.accountId,turn.conversationId,turn.sourceEventId);
+  }
+
+  hasDuplicateHold(turn) {
+    return !!turn && !!this.db.prepare(`SELECT 1 FROM events WHERE account_id=? AND conversation_id=?
+      AND event_id=? AND json_extract(evidence_json,'$.duplicate_hold')=1`)
+      .get(turn.accountId,turn.conversationId,turn.sourceEventId);
+  }
+
   listConversationOutboundTexts(accountId, conversationId) {
     return this.db.prepare("SELECT content FROM outbox WHERE account_id=? AND conversation_id=? AND kind IN ('text','contact_fallback') AND content IS NOT NULL ORDER BY created_at")
       .all(accountId, conversationId).map(row => row.content);

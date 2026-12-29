@@ -30,11 +30,11 @@ export function validateConversationScope(snapshot, expected) {
     messages, profileFields: Array.isArray(snapshot.profileFields) ? snapshot.profileFields : [] };
 }
 
-export async function readConversation(page, expected, uid, { observationOnly = false } = {}) {
+export async function readConversation(page, expected, uid, { observationOnly = false, singleRead = false } = {}) {
   if (!page || typeof page.evaluate !== 'function') throw new TypeError('existing_page_required');
   let lastError;
   const hydrationDeadline=Date.now()+4000;
-  for (let attempt = 0; attempt < (observationOnly ? 1 : 40); attempt++) {
+  for (let attempt = 0; attempt < (observationOnly || singleRead ? 1 : 40); attempt++) {
   const snapshot = await page.evaluate(({ accountId, uid, observationOnly }) => {
     const rendered = el => el?.checkVisibility ? el.checkVisibility({ checkOpacity: true, checkVisibilityCSS: true }) : Boolean(el?.getClientRects?.().length);
     const text = el => String(el?.innerText || '').trim();
@@ -78,7 +78,7 @@ export async function readConversation(page, expected, uid, { observationOnly = 
   if (snapshot?.error) throw new Error(snapshot.error);
   if(!observationOnly&&snapshot?.messages?.length===0&&snapshot.activeKey===`Total-${uid}`){
     lastError=new Error('conversation_messages_not_hydrated');
-    if(Date.now()<hydrationDeadline){
+    if(!singleRead && Date.now()<hydrationDeadline){
       if(typeof page.waitForTimeout==='function')await page.waitForTimeout(50);
       else await new Promise(resolve=>setTimeout(resolve,50));
       continue;
@@ -89,7 +89,7 @@ export async function readConversation(page, expected, uid, { observationOnly = 
   catch (error) {
     lastError = error;
     const activeMatch = /^(?:Total|Active)-([a-f0-9]{24})$/.exec(snapshot.activeKey || '');
-    if (observationOnly || activeMatch?.[1] !== uid || !['profile_uid_mismatch','nickname_mismatch','account_title_mismatch'].includes(error.message)) throw error;
+    if (observationOnly || singleRead || activeMatch?.[1] !== uid || !['profile_uid_mismatch','nickname_mismatch','account_title_mismatch'].includes(error.message)) throw error;
     await new Promise(resolve => setTimeout(resolve, 100));
   }
   }

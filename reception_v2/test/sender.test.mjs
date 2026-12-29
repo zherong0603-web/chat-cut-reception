@@ -491,3 +491,62 @@ test('ordinary business terms containing mobile phones can be sent',async t=>{
   const intent=f.store.createIntent({turnId:f.turn.turnId,kind:'text',content:'您是想了解手机配件仓储吗？'});
   assert.equal((await f.sender.sendText(intent.intentId,f.scope,1000)).state,'sent');
 });
+
+for(const stage of ['before','during','after'])test('native card '+stage+' click failure keeps the text receipt and records only an actual attempt',async t=>{
+ const f=fixture();
+ t.after(()=>{f.store.close();fs.rmSync(f.dir,{recursive:true,force:true})});
+ f.browser.state.manual=true;
+ f.browser.supportsClickBoundary=()=>true;
+ f.browser.clickTextSend=async(_scope,_at,begin)=>{begin?.();f.browser.calls.push('text')};
+ f.browser.clickPreparedCard=async(_scope,_at,begin)=>{
+   if(stage==='before')throw Error('unique_enabled_card_send_required');
+   begin?.();
+   f.browser.calls.push('click-card');
+   throw Error(stage==='during'?'timeout':'outside_reply_hours');
+ };
+ const wait=f.browser.waitForReceipt;
+ f.browser.waitForReceipt=async i=>i.kind==='text'?wait(i):{serverStatus:'pending'};
+ const text=f.store.createIntent({turnId:f.turn.turnId,kind:'text',content:'你好'});
+ const card=f.store.createIntent({turnId:f.turn.turnId,kind:'card',payload:{cardTitle:DEFAULT_CARD.title}});
+ const result=await f.sender.sendTextAndCard(text.intentId,card.intentId,f.scope,1000,{deferReceipt:true});
+ const done=await (result.settlement??result);
+ assert.equal(done.text.state,'sent');
+ assert.equal(done.card.state,stage==='before'?'failed':'uncertain');
+ assert.equal(f.store.getIntent(card.intentId).submittedAtMs,stage==='before'?null:2000);
+ assert.equal(f.browser.calls.filter(c=>c==='click-card').length,stage==='before'?0:1);
+ assert.equal(f.browser.calls.filter(c=>c==='text').length,1);
+});
+
+for(const phase of [1,2,'fill',3])test('interrupted native pair setup has no fake submission or pending draft at '+phase,async t=>{
+ const f=fixture();
+ t.after(()=>{f.store.close();fs.rmSync(f.dir,{recursive:true,force:true})});
+ f.browser.state.manual=true;
+ f.browser.supportsClickBoundary=()=>true;
+ const mode=f.browser.mode;
+ let calls=0;
+ f.browser.mode=async()=>({...await mode(),scopeReady:++calls!==phase});
+ if(phase==='fill')f.browser.fillText=async()=>{throw Error('unique_message_input_required')};
+ const text=f.store.createIntent({turnId:f.turn.turnId,kind:'text',content:'你好'});
+ const card=f.store.createIntent({turnId:f.turn.turnId,kind:'card',payload:{cardTitle:DEFAULT_CARD.title}});
+ const result=await f.sender.sendTextAndCard(text.intentId,card.intentId,f.scope,1000);
+ assert.equal(result.state,'failed');
+ for(const intent of f.store.listIntents(f.turn.turnId)){
+   assert.equal(intent.state,'failed');
+   assert.equal(intent.submittedAtMs,null);
+ }
+ assert.equal(f.browser.calls.includes('text'),false);
+});
+test('a last-moment merchant answer releases the program draft only before a click',async t=>{
+ for(const begun of [false,true]){
+  const f=fixture();
+  t.after(()=>{f.store.close();fs.rmSync(f.dir,{recursive:true,force:true})});
+  const text=f.store.createIntent({turnId:f.turn.turnId,kind:'text',content:'您好'});
+  f.browser.state.manual=true;
+  f.browser.supportsClickBoundary=()=>true;
+  f.browser.discardOwnDraft=async (scope,value)=>{assert.equal(value,'您好');assert.equal(scope.conversationId,conversationId);f.browser.calls.push('discard')};
+  f.browser.clickTextSend=async(s,at,begin)=>{if(begun)begin();throw Error('reply_already_present')};
+  const r=await f.sender.sendText(text.intentId,f.scope,1000);
+  assert.equal(f.browser.calls.includes('discard'),!begun);
+  assert.equal(r.state,begun?'uncertain':'failed');
+ }
+});

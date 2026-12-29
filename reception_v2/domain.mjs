@@ -28,3 +28,12 @@ export function normalizeText(value) {
 export function contentHash(value) {
   return crypto.createHash('sha256').update(normalizeText(value)).digest('hex');
 }
+
+// A visible merchant answer can suppress a duplicate. It is never a receipt.
+export function merchantAnswer(messages, sinceMs) {
+  if (!Number.isFinite(sinceMs)) return null;
+  return messages.find(m => m.direction === 'right' && !m.ai && !m.system &&
+    ((m.type === 'TEXT' && m.text?.trim() && m.text.trim() !== CARD_CLICK_ACK_TEXT) ||
+     ['IMAGE','VIDEO','FILE','AUDIO'].includes(m.type)) && Number.isFinite(m.platformTimeMs) &&
+    m.platformTimeMs >= sinceMs) ?? null;
+}

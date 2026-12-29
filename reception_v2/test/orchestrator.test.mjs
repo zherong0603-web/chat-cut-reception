@@ -210,7 +210,7 @@ test('identical visible preview with a new native event creates a new turn',asyn
 });
 test('existing native WeCom card is not sent again',async()=>{const f=fixture();const messages=[{nativeId:'jarvis-msg-'+u1+'.'+accountId+'.m1',direction:'left',type:'TEXT',text:'你好',platformTimeMs:1000,isCustomerText:true},{nativeId:'jarvis-msg-'+u1+'.'+accountId+'.card1',direction:'right',type:'CARD',text:'企微_运去哪海外仓（企微）',platformTimeMs:1100,isCustomerText:false}];const o=createOrchestrator({...f.orchestrator.deps,selectConversation:async()=>({accountId,conversationId:u1,nickname:'甲',profileFields:[],messages})});try{const result=await o.processRow({uid:u1,needsReply:true});assert.equal(f.state.calls.filter(x=>x==='text-send').length,1);assert.equal(f.state.calls.filter(x=>x==='card-send').length,0);assert.equal(result.card.state,'already_present_native_history');}finally{f.store.close();fs.rmSync(f.dir,{recursive:true,force:true});}});
 test('unrelated native business card does not suppress the target WeCom card',async()=>{const f=fixture();const messages=[{nativeId:'jarvis-msg-'+u1+'.'+accountId+'.m1',direction:'left',type:'TEXT',text:'你好',platformTimeMs:1000,isCustomerText:true},{nativeId:'jarvis-msg-'+u1+'.'+accountId+'.card1',direction:'right',type:'CARD',text:'产品资料卡',platformTimeMs:1100,isCustomerText:false}];const o=createOrchestrator({...f.orchestrator.deps,selectConversation:async()=>({accountId,conversationId:u1,nickname:'甲',profileFields:[],messages})});try{const result=await o.processRow({uid:u1,needsReply:true});assert.equal(f.state.calls.filter(x=>x==='card-send').length,1);assert.notEqual(result.card?.state,'already_present_native_history');}finally{f.store.close();fs.rmSync(f.dir,{recursive:true,force:true});}});
-test('existing native outbound text is included in reply deduplication',async()=>{const f=fixture();const nativeText='您好，之前已经回复过';const messages=[{nativeId:'jarvis-msg-'+u1+'.'+accountId+'.m1',direction:'left',type:'TEXT',text:'你好',platformTimeMs:1000,isCustomerText:true},{nativeId:'jarvis-msg-'+u1+'.'+accountId+'.m2',direction:'right',type:'TEXT',text:nativeText,platformTimeMs:1100,isCustomerText:false}];let seen=null;const o=createOrchestrator({...f.orchestrator.deps,selectConversation:async()=>({accountId,conversationId:u1,nickname:'甲',profileFields:[],messages}),composeReply:a=>{seen=a;return{text:'全新的回复',offerCard:false,needsHuman:false,nextState:'waiting_contact'}}});try{await o.processRow({uid:u1,needsReply:true});assert(seen.avoidTexts.includes(nativeText));}finally{f.store.close();fs.rmSync(f.dir,{recursive:true,force:true});}});
+test('existing native outbound text is included in reply deduplication',async()=>{const f=fixture();const nativeText='您好，之前已经回复过';const messages=[{nativeId:'jarvis-msg-'+u1+'.'+accountId+'.m1',direction:'left',type:'TEXT',text:'你好',platformTimeMs:1000,isCustomerText:true},{nativeId:'jarvis-msg-'+u1+'.'+accountId+'.m2',direction:'right',type:'TEXT',text:nativeText,platformTimeMs:900,isCustomerText:false}];let seen=null;const o=createOrchestrator({...f.orchestrator.deps,selectConversation:async()=>({accountId,conversationId:u1,nickname:'甲',profileFields:[],messages}),composeReply:a=>{seen=a;return{text:'全新的回复',offerCard:false,needsHuman:false,nextState:'waiting_contact'}}});try{await o.processRow({uid:u1,needsReply:true});assert(seen.avoidTexts.includes(nativeText));}finally{f.store.close();fs.rmSync(f.dir,{recursive:true,force:true});}});
 test('contact discovered during quiet window is pushed before any reply',async()=>{let now=1000,reads=0;const f=fixture();const contact={accountId,conversationId:u1,kind:'phone',value:'17300006725',source:'profile',verified:true};const o=createOrchestrator({...f.orchestrator.deps,now:()=>now,sleep:async ms=>{now+=ms;},readContacts:async()=>{reads++;return reads>1?[contact]:[];}});try{const result=await o.processRow({uid:u1,needsReply:true});assert.equal(result.state,'contact_obtained');assert.equal(f.state.calls.length,0);assert.equal(f.state.cards[0].kind,'ready_to_follow');}finally{f.store.close();fs.rmSync(f.dir,{recursive:true,force:true});}});
 test('new row without overdue badge is still processed after baseline',async()=>{const f=fixture({rows:[]});const sidebar={rows:[]};const o=createOrchestrator({...f.orchestrator.deps,readSidebar:async()=>sidebar});try{await o.pollOnce();sidebar.rows=[{uid:u1,nickname:'甲',needsReply:false,statusText:'',preview:'对方通过笔记进入私信',time:'10:00'}];const result=await o.pollOnce();assert.equal(result.processed,1);assert.equal(f.store.listTurns(accountId,u1).length,1);}finally{f.store.close();fs.rmSync(f.dir,{recursive:true,force:true});}});
 test('overdue row without readable customer text gets a safe generic reply',async()=>{const f=fixture();f.browser.state.manual=true;f.state.receiptFor=intent=>({serverStatus:'confirmed',accountId,conversationId:intent.conversationId,content:intent.content,type:intent.kind==='card'?'CARD':'TEXT',cardTitle:intent.kind==='card'?'企微_运去哪海外仓（企微）':null,platformTimeMs:10000,observedAtMs:10600,visibleAtMs:10600,senderId:accountId,receiverId:intent.conversationId,direction:'OUTBOUND',nativeId:`id_${accountId}.${intent.conversationId}.${intent.intentId}`});const o=createOrchestrator({...f.orchestrator.deps,selectConversation:async()=>({accountId,conversationId:u1,nickname:'甲',profileFields:[],messages:[{nativeId:'jarvis-msg-'+u1+'.'+accountId+'.sys',direction:'right',type:'GENERAL',text:'系统欢迎',platformTimeMs:1000,isCustomerText:false,ai:false,system:true}]})});const at=new Date(9000);const time=[at.getHours(),at.getMinutes(),at.getSeconds()].map(v=>String(v).padStart(2,'0')).join(':');try{const result=await o.processRow({uid:u1,needsReply:true,statusTags:['[超时未回复]'],preview:'[卡片]',time});assert.equal(result.state,'waiting_contact');assert.equal(f.state.calls.filter(x=>x==='text-send').length,1);assert.equal(f.state.calls.filter(x=>x==='card-send').length,1);}finally{f.store.close();fs.rmSync(f.dir,{recursive:true,force:true});}});
@@ -258,7 +258,7 @@ test('failed human takeover stays queued for a later retry',async()=>{
 });
 test('live takeover failure retries silently instead of creating a card',async()=>{
   let now=new Date(2026,9,28,10,0,0).getTime();
-  const f=fixture({rows:[]});const sidebar={rows:[]};let attempts=0;const sender={enterHumanMode:async()=>{attempts++;if(attempts===1)throw new Error('native_takeover_control_required');return{clicked:true};}};
+  const f=fixture({rows:[]});const sidebar={rows:[]};let attempts=0;const sender={...f.sender,enterHumanMode:async()=>{attempts++;if(attempts===1)throw new Error('native_takeover_control_required');return{clicked:true};}};
   const o=createOrchestrator({...f.orchestrator.deps,readSidebar:async()=>sidebar,sender,now:()=>now});
   try{await o.pollOnce();sidebar.rows=[{uid:u1,nickname:'甲',needsReply:true,platformAiActive:true,statusTags:['接待中'],time:'10:00:00'}];await o.pollOnce();assert.equal(f.state.cards.length,0);now+=3000;const retried=await o.pollOnce();assert.equal(attempts,2);assert.equal(retried.processed,1);assert.equal(f.state.cards.length,0);}finally{f.store.close();fs.rmSync(f.dir,{recursive:true,force:true});}
 });
@@ -1146,4 +1146,173 @@ test('restart only accepts an actual new unanswered customer question after a ze
       assert.equal(f.state.calls.filter(x=>x==='text-send').length,count,String(delay));
     }finally{f.store.close();fs.rmSync(f.dir,{recursive:true,force:true});}
   }
+});
+
+function answeredMessage(at) {
+  return {nativeId:'jarvis-msg-'+accountId+'.'+u1+'.operator',direction:'right',
+    type:'TEXT',text:'仓储报价我来跟进',platformTimeMs:at};
+}
+test('restart never greets or sends a card over a merchant answer, but a later question stays eligible',async t=>{
+  const f=scheduledNativeFixture({sourceTime:Date.parse('2026-11-21T18:09:52+08:00')});
+  t.after(()=>{f.store.close();fs.rmSync(f.dir,{recursive:true,force:true})});
+  f.scope.messages.push(answeredMessage(f.now-5000));
+  await f.o.sweepVisibleOverdue({processToday:true,contactScan:false});
+  assert.deepEqual(f.state.calls,[]);
+  const stored=f.store.db.prepare('SELECT evidence_json FROM events WHERE event_id=?').get(f.scope.messages[0].nativeId);
+  assert.equal(JSON.parse(stored.evidence_json).merchant_reply_at_ms,f.now-5000);
+  f.scope.messages.push({...f.scope.messages[0],nativeId:f.scope.messages[0].nativeId+'new',platformTimeMs:f.now-900,text:'还有头程吗'});
+  await f.o.processRow(f.rows[0]);
+  assert.equal(f.state.calls.filter(x=>x==='text-send').length,1);
+});
+test('takeover rereads the active conversation even when its quiet period has expired',async t=>{
+  for(const answer of [true,false]){
+    const f=scheduledNativeFixture({sourceTime:Date.parse('2026-11-21T18:09:52+08:00')});
+    t.after(()=>{f.store.close();fs.rmSync(f.dir,{recursive:true,force:true})});
+    f.browser.state.manual=false;
+    let reads=0;
+    const after=answer?answeredMessage(f.now-10):{...f.scope.messages[0],nativeId:f.scope.messages[0].nativeId+'last',text:'请不要再联系我',platformTimeMs:f.now-20};
+    const o=createOrchestrator({...f.o.deps,selectConversation:async()=>++reads===1?f.scope:
+      {...f.scope,messages:[...f.scope.messages,after]}});
+    await o.processRow(f.rows[0]);
+    assert.deepEqual(f.state.calls,['takeover']);
+    assert.ok(reads>=2);
+  }
+});
+
+for(const failure of ['native_takeover_control_required','active_contact_not_unique','active_customer_required','active_uid_changed_before_send'])
+for(const cold of [false,true])test('a failed '+(cold?'startup':'live')+' takeover resumes the whole unanswered row exactly once '+failure,async t=>{
+ const f=scheduledNativeFixture({preview:'咨询美国仓',platformAiActive:true});
+ t.after(()=>{f.store.close();fs.rmSync(f.dir,{recursive:true,force:true})});
+ const row=f.rows.pop();
+ row.needsReply=false;
+ let now=f.now,blocked=true;
+ f.browser.state.manual=false;
+ const takeover=f.browser.clickTakeover;
+ f.browser.clickTakeover=async (...args)=>{
+   if(blocked)throw new Error(failure);
+   return takeover(...args);
+ };
+ const o=createOrchestrator({...f.o.deps,now:()=>now,sleep:async ms=>{now+=ms},
+   replySchedule:createReplySchedule({now:()=>now})});
+ if(!cold)await o.pollOnce();
+ f.rows.push(row);
+ if(cold)await o.sweepVisibleOverdue({processToday:true,contactScan:false});
+ else await o.pollOnce();
+ assert.deepEqual(f.state.calls,[]);
+ blocked=false;
+ now+=2300;
+ await o.pollOnce();
+ await o.pollOnce();
+ assert.equal(f.state.calls.filter(v=>v==='text-send').length,1);
+ assert.equal(f.state.calls.filter(v=>v==='card-send').length,1);
+});
+test('split consumer purchase waits without a card, then declines once without qualifying a lead',async t=>{
+ const f=fixture();
+ t.after(()=>{f.store.close();fs.rmSync(f.dir,{recursive:true,force:true})});
+ const scope=f.scopeFor(u1),first=scope.messages.pop();
+ const o=createOrchestrator({...f.orchestrator.deps,selectConversation:async()=>scope});
+ for(const [i,text] of ['我在eBay买了双鞋','卖家不直邮','你能帮我寄回国内吗？'].entries()){
+   scope.messages.push({...first,nativeId:first.nativeId+i,platformTimeMs:1000+i*3000,text});
+   await o.processRow({uid:u1,needsReply:true,preview:text});
+ }
+ assert.equal(f.state.calls.filter(c=>c==='card-send').length,0);
+ assert.equal(f.state.calls.filter(c=>c.startsWith('fill:')&&/不接|不做/.test(c)).length,1);
+ assert.ok(!f.state.calls.some(c=>/加企微|加我|名片/.test(c)));
+});
+test('a click or a new entry hint does not reopen a question answered by a person',async t=>{
+ for(const click of [true,false]){
+  const preview=click?'对方已点击你的企业微信联系卡':'对方通过广告进入私信';
+  const f=scheduledNativeFixture({preview});
+  t.after(()=>{f.store.close();fs.rmSync(f.dir,{recursive:true,force:true})});
+  f.scope.messages[0].platformTimeMs-=3000;
+  f.scope.messages.push(answeredMessage(f.now-2500),{nativeId:'hint',text:preview,isEntryHint:true,
+    direction:'center',type:'RICH_HINT',platformTimeMs:f.now});
+  await f.o.processRow(f.rows[0]);
+  assert.equal(f.state.calls.filter(x=>x==='text-send').length,click?1:0);
+  assert.equal(f.state.calls.includes('card-send'),false);
+ }
+});
+for(const step of ['text','card'])test('stopped before '+step+' click does not count as waiting for a lead',async t=>{
+ const f=scheduledNativeFixture();
+ t.after(()=>{f.store.close();fs.rmSync(f.dir,{recursive:true,force:true})});
+ f.browser.supportsClickBoundary=()=>true;
+ f.browser.clickTextSend=async(s,at,begin)=>{if(step==='text')throw Error('draft_changed');begin()};
+ f.browser.prepareCard=async()=>true;
+ f.browser.clickPreparedCard=async()=>{throw Error('unique_enabled_card_send_required')};
+ const o=createOrchestrator({...f.o.deps,deferReceipts:true});
+ await o.processRow(f.rows[0]);
+ await o.drainReceipts();
+ assert.equal(f.store.getConversation(accountId,u1).state,'needs_human');
+ assert.ok(f.state.cards.some(x=>x.kind==='send_failed'&&x.completed.includes(step==='text'?'文字未':'名片未')));
+});
+for(const flagged of [false,true])test('restart after repetitive messages answers a distinct location question with an unverified card, overdue='+flagged,async t=>{
+ const f=scheduledNativeFixture({preview:'美国方向'});
+ t.after(()=>{f.store.close();fs.rmSync(f.dir,{recursive:true,force:true})});
+ const first=f.scope.messages.pop();
+ let now=f.now;
+ const deps={...f.o.deps,now:()=>now,replySchedule:createReplySchedule({now:()=>now})};
+ const o=createOrchestrator(deps);
+ const receipt=f.state.receiptFor;
+ f.state.receiptFor=i=>i.kind==='card'?{serverStatus:'pending'}:{...receipt(i),platformTimeMs:now+100,observedAtMs:now+120};
+ const add=(text,i)=>{
+   f.rows[0].preview=text;
+   f.rows[0].time='18:10:'+String(i*3).padStart(2,'0');
+   f.scope.messages.push({...first,nativeId:first.nativeId+i,text,platformTimeMs:now});
+ };
+ for(let i=0;i<4;i++){
+   add('美国方向',i);
+   await o.processRow(f.rows[0]);
+   now+=3000;
+ }
+ assert.equal(f.store.getConversation(accountId,u1).state,'needs_human');
+ const before=f.state.calls.filter(x=>x==='text-send').length;
+ add('仓库在哪个城市呢？',4);
+ f.rows[0].needsReply=flagged;
+ const restarted=createOrchestrator(deps);
+ await restarted.sweepVisibleOverdue({processToday:true,contactScan:false});
+ await restarted.pollOnce();
+ assert.equal(f.state.calls.filter(x=>x==='text-send').length,before+1);
+ assert.match(f.state.calls.filter(x=>x.startsWith('fill:')).at(-1),/城市|仓库位置|仓点/);
+ assert.equal(f.state.calls.filter(x=>x==='card-send').length,1);
+});
+test('a held row cannot restart sales after an acknowledgement or a merchant image',async t=>{
+ for(const image of [true,false]){
+  const f=heldFixture(1400);
+  t.after(()=>{f.store.close();fs.rmSync(f.dir,{recursive:true,force:true})});
+  if(image)f.scope.messages.push({...answeredMessage(f.now),type:'IMAGE',text:''});
+  else f.scope.messages.at(-1).text='谢谢';
+  await f.o.sweepVisibleOverdue({processToday:true,contactScan:false});
+  assert.ok(!f.state.calls.includes('text-send')&&!f.state.calls.includes('card-send'));
+ }
+});
+test('an entry followed by a card click does not send a second greeting',async t=>{
+ const preview='对方已点击你的企业微信联系卡';
+ const f=scheduledNativeFixture({entry:true,preview});
+ t.after(()=>{f.store.close();fs.rmSync(f.dir,{recursive:true,force:true})});
+ f.scope.messages[0].platformTimeMs-=2400;
+ f.scope.messages.push({nativeId:'click',direction:'center',type:'RICH_HINT',text:preview,isEntryHint:true,platformTimeMs:f.now});
+ await f.o.processRow(f.rows[0]);
+ assert.equal(f.state.calls.filter(c=>c==='text-send').length,1);
+ assert.ok(!f.state.calls.includes('card-send'));
+});
+test('a late human intervention before card click never masks an unknown text or invents a successful card',async t=>{
+ for(const pending of [true,false]){
+   const f=scheduledNativeFixture();
+   t.after(()=>{f.store.close();fs.rmSync(f.dir,{recursive:true,force:true})});
+   const sender={...f.sender,sendTextAndCard:async()=>({state:'partial',
+     text:pending?{state:'uncertain'}:{state:'sent',withinThreeSeconds:false},
+     card:{state:'failed',reason:'reply_already_present'}})};
+   const o=createOrchestrator({...f.o.deps,sender});
+   const r=await o.processRow(f.rows[0]);
+   assert.equal(r.state,'needs_human');
+   assert.ok(!f.state.cards.some(c=>c.completed.includes('卡片已发出')));
+ }
+});
+test('an additional entry alone cannot replay a welcome after an earlier merchant answer in this shift',async t=>{
+ const f=scheduledNativeFixture({entry:true});
+ t.after(()=>{f.store.close();fs.rmSync(f.dir,{recursive:true,force:true})});
+ f.scope.messages.unshift(answeredMessage(f.now-20000));
+ await f.o.sweepVisibleOverdue({processToday:true,contactScan:false});
+ assert.equal(f.state.calls.includes('text-send'),false);
+ assert.equal(f.state.calls.includes('card-send'),false);
 });

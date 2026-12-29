@@ -2,6 +2,8 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
 
+import { merchantAnswer, normalizeText } from './domain.mjs';
+import { readConversation } from './scope.mjs';
 import { DEFAULT_CARD } from './account-config.mjs';
 import { acceptsAccountTitle } from './sidebar.mjs';
 import { assertReplySourceWindow } from './reply-schedule.mjs';
@@ -164,35 +166,59 @@ export async function verifiedCardButton(root, cardConfig) {
   return button;
 }
 
-async function clickPreparedCardElement({ page, scope, cardConfig = DEFAULT_CARD, assertActive = async () => {}, canSend = () => true,replySchedule=null,sourcePlatformTimeMs=null,now=Date.now }) {
+// Re-read the selected account and UID after the UI waits, immediately before committing a click.
+async function checkLatest(scope, readLatest, sourceTime, pairedText, card) {
+  if (!readLatest) return;
+  const current = await readLatest(scope);
+  if (current.accountId !== scope.accountId || current.conversationId !== scope.conversationId)
+    throw new Error('selected_scope_mismatch');
+  const incoming=scope.messages.filter(m=>m.isCustomerText||m.platformTimeMs===sourceTime);
+  const last=Math.max(sourceTime,...incoming.map(m=>m.platformTimeMs));
+  if (!current.messages.some(m=>m.platformTimeMs===last && incoming.some(old=>old.nativeId===m.nativeId)))
+    throw new Error('target_message_dom_not_hydrated');
+  const known=new Set(scope.messages.map(m=>m.nativeId));
+  if (current.messages.some(m=>m.isCustomerText && m.platformTimeMs>=last && !known.has(m.nativeId)))
+    throw new Error('new_customer_message');
+  if (card && current.messages.some(m=>m.direction==='right'&&m.type==='CARD'&&m.text?.includes(card.title)))
+    throw new Error('card_already_present');
+  const answers=current.messages.filter(m=>merchantAnswer([m],last));
+  // Only the text just sent by this pair may precede its card.
+  if (answers.length && !(pairedText && answers.length===1 && answers[0].type==='TEXT' && !known.has(answers[0].nativeId) &&
+      normalizeText(answers[0].text)===normalizeText(pairedText))) throw new Error('reply_already_present');
+}
+
+async function clickPreparedCardElement({ page, scope, cardConfig = DEFAULT_CARD, assertActive = async () => {}, canSend = () => true,replySchedule=null,sourcePlatformTimeMs=null,now=Date.now,beforeClick,readLatest,pairedText }) {
   const root = activeConversationRootLocator(page, scope);
   if (await root.count() !== 1) throw new Error('exact_active_conversation_root_required');
   const button = await verifiedCardButton(root,cardConfig);
+  await checkLatest(scope, readLatest, sourcePlatformTimeMs, pairedText, cardConfig);
   await assertActive(scope);
   assertNativeSendAllowed({canSend,replySchedule,sourcePlatformTimeMs,now});
+  beforeClick?.();
   await button.click({ timeout: 1000 }); await assertActive(scope);
 }
 
-export async function clickPreparedWeComCard({ page, scope, cardConfig = DEFAULT_CARD, assertActive = async () => {}, canSend = () => true,replySchedule=null,sourcePlatformTimeMs=null,now=Date.now }) {
+export async function clickPreparedWeComCard({ page, scope, cardConfig = DEFAULT_CARD, assertActive = async () => {}, canSend = () => true,replySchedule=null,sourcePlatformTimeMs=null,now=Date.now,beforeClick,readLatest,pairedText }) {
   await assertActive(scope);
-  return clickPreparedCardElement({page,scope,cardConfig,assertActive,canSend,replySchedule,sourcePlatformTimeMs,now});
+  return clickPreparedCardElement({page,scope,cardConfig,assertActive,canSend,replySchedule,sourcePlatformTimeMs,now,beforeClick,readLatest,pairedText});
 }
 
-export async function sendConfiguredWeComCard({ page, scope, cardConfig = DEFAULT_CARD, assertActive = async () => {}, canSend = () => true,replySchedule=null,sourcePlatformTimeMs=null,now=Date.now }) {
+export async function sendConfiguredWeComCard({ page, scope, cardConfig = DEFAULT_CARD, assertActive = async () => {}, canSend = () => true,replySchedule=null,sourcePlatformTimeMs=null,now=Date.now,beforeClick,readLatest,pairedText }) {
   await assertActive(scope);
   const root = activeConversationRootLocator(page, scope);
   if (await root.count() !== 1) throw new Error('exact_active_conversation_root_required');
   assertNativeSendAllowed({canSend,replySchedule,sourcePlatformTimeMs,now});
   await prepareWeComCardPanel(root, cardConfig); await assertActive(scope);
-  return clickPreparedCardElement({page,scope,cardConfig,assertActive,canSend,replySchedule,sourcePlatformTimeMs,now});
+  return clickPreparedCardElement({page,scope,cardConfig,assertActive,canSend,replySchedule,sourcePlatformTimeMs,now,beforeClick,readLatest,pairedText});
 }
 
-export async function clickConfiguredTextSend({ page, scope, expectedText, assertActive = async () => {}, canSend = () => true,replySchedule=null,sourcePlatformTimeMs=null,now=Date.now }) {
+export async function clickConfiguredTextSend({ page, scope, expectedText, assertActive = async () => {}, canSend = () => true,replySchedule=null,sourcePlatformTimeMs=null,now=Date.now,beforeClick,readLatest }) {
   await assertActive(scope);const root=activeConversationRootLocator(page,scope);
   if(await root.count()!==1)throw new Error('exact_active_conversation_root_required');
   const button=root.locator('.reply-bottom-bar button').filter({visible:true});
   if(await button.count()!==1||!(await button.isEnabled()))throw new Error('unique_enabled_send_control_required');
   assertNativeSendAllowed({canSend,replySchedule,sourcePlatformTimeMs,now});
+  await checkLatest(scope, readLatest, sourcePlatformTimeMs);
   const finalMode=await assertActive(scope);
   if (finalMode && (finalMode.manual !== true || finalMode.inputReady !== true || finalMode.overlayVisible || finalMode.takeoverVisible))
     throw new Error('manual_mode_required');
@@ -201,6 +227,7 @@ export async function clickConfiguredTextSend({ page, scope, expectedText, asser
     if (!expectedText || await input.count() !== 1 || await input.inputValue() !== expectedText) throw new Error('draft_changed');
   }
   assertNativeSendAllowed({canSend,replySchedule,sourcePlatformTimeMs,now});
+  beforeClick?.();
   await button.click({timeout:1000});await assertActive(scope);
 }
 
@@ -603,10 +630,11 @@ export async function openBrowser({ profileDir, headless = true, accountId, acco
     return value;
   }
 
+  const readLatest=scope=>readConversation(page,{accountId,accountName},scope.conversationId,{singleRead:true});
   function cardTransport(cardConfig) {
     const reader = createNativeReceiptReader({accountId,card:cardConfig,nativeRecords,request:context.request,
       isActive:()=>!transport.crashed && !transport.closed && !page.isClosed()});
-    const options = {page,cardConfig,assertActive,canSend,replySchedule};
+    const options = {page,cardConfig,assertActive,canSend,replySchedule,readLatest};
     return {
       async prepareCard(scope,sourcePlatformTimeMs) {
         await assertActive(scope);
@@ -617,8 +645,8 @@ export async function openBrowser({ profileDir, headless = true, accountId, acco
         await verifiedCardButton(root,cardConfig);
         await assertActive(scope);
       },
-      clickPreparedCard: (scope,sourcePlatformTimeMs) => clickPreparedWeComCard({...options,scope,sourcePlatformTimeMs}),
-      sendCard: (scope,sourcePlatformTimeMs) => sendConfiguredWeComCard({...options,scope,sourcePlatformTimeMs}),
+      clickPreparedCard: (scope,sourcePlatformTimeMs,beforeClick,pairedText) => clickPreparedWeComCard({...options,scope,sourcePlatformTimeMs,beforeClick,pairedText}),
+      sendCard: (scope,sourcePlatformTimeMs,beforeClick,pairedText) => sendConfiguredWeComCard({...options,scope,sourcePlatformTimeMs,beforeClick,pairedText}),
       peekReceipt:reader.peekReceipt,
       readNativeHistory:reader.readNativeHistory,
       waitForReceipt:reader.waitForReceipt,
@@ -716,11 +744,25 @@ export async function openBrowser({ profileDir, headless = true, accountId, acco
       if (await input.inputValue() !== '') throw new Error('existing_operator_draft_preserved');
       assertNativeSendAllowed({canSend,replySchedule,sourcePlatformTimeMs});
       await input.fill(text, { timeout: 1000 }); pendingText = {text,uid:scope.conversationId}; await assertActive(scope); },
-    async clickTextSend(scope,sourcePlatformTimeMs) {
+    async discardOwnDraft(scope,text) {
+      if (!pendingText || pendingText.uid!==scope.conversationId || pendingText.text!==text) return;
+      pendingText=null;
+      await assertActive(scope);
+      const input=activeConversationRootLocator(page,scope).locator('.reply-box-wrap textarea.reply-textarea').filter({visible:true});
+      if(await input.count()!==1)return;
+      // Recheck the text and active customer in the same page task that clears our draft.
+      await input.evaluate((el,{uid,text})=>{
+        const contacts=el.closest('#walle-ad')?.querySelectorAll('.sx-contact-item.active');
+        if (contacts?.length!==1 || contacts[0].getAttribute('data-key')!=='Total-'+uid || el.value!==text)return;
+        el.value='';
+        el.dispatchEvent(new Event('input',{bubbles:true}));
+      },{uid:scope.conversationId,text},{timeout:300});
+    },
+    supportsClickBoundary:()=>true,
+    async clickTextSend(scope,sourcePlatformTimeMs,beforeClick) {
       const pending = pendingText;
-      pendingText = null;
       if (!pending || pending.uid !== scope.conversationId) throw new Error('missing_pending_text');
-      return clickConfiguredTextSend({page,scope,expectedText:pending.text,assertActive,canSend,replySchedule,sourcePlatformTimeMs});
+      return clickConfiguredTextSend({page,scope,expectedText:pending.text,readLatest,beforeClick:()=>{beforeClick?.();pendingText=null;},assertActive,canSend,replySchedule,sourcePlatformTimeMs});
     },
     ...cardTransport(cardConfig),
     withCard(otherCard) { return {...browser, ...cardTransport(otherCard)}; },

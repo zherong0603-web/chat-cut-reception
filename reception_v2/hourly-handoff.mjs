@@ -61,7 +61,8 @@ export function readSlot(dir,name,window){
 // Assign delayed imports to one digest, preserving their actual platform time.
 export function readHourlyData(db,a,facts,{start,end,shiftStart=start-24*hour,final=false}){
   const events=db.prepare(`SELECT e.conversation_id uid,e.type,e.platform_time_ms atMs,
-    e.detected_at_ms seen,e.event_id eventId,t.turn_id turnId,i.text
+    e.detected_at_ms seen,e.event_id eventId,
+    json_extract(e.evidence_json,'$.merchant_reply_at_ms') merchantAt,t.turn_id turnId,i.text
     FROM events e
     LEFT JOIN turn_inbound_events i ON i.event_id=e.event_id
     LEFT JOIN turns t ON t.turn_id=i.turn_id AND t.account_id=e.account_id AND t.conversation_id=e.conversation_id
@@ -118,7 +119,7 @@ export function readHourlyData(db,a,facts,{start,end,shiftStart=start-24*hour,fi
     const otherReturn=/(?:非本仓|非你们仓|其他仓|别的仓|不是你们仓).{0,16}(?:退货|退件)|(?:退货|退件).{0,16}(?:非本仓|非你们仓|其他仓|别的仓|不是你们仓)/s.test(context);
     const closed=meta?.state==='stopped'||kinds.includes('refusal');
     const reject=kinds.find(v=>['personal_shipping','peer_cooperation','unsupported_business'].includes(v));
-    const excluded=closed||otherReturn||unsupported||reject;
+    const excluded=closed||otherReturn||unsupported||reject||kind==='buyer_pending';
     const rows=e?attempts.all(a.accountId,uid,e.turnId,e.atMs,CARD_CLICK_ACK_TEXT):[];
     const replied=rows.some(row=>{
       const receipt=JSON.parse(row.evidence_json||'null');
@@ -127,7 +128,10 @@ export function readHourlyData(db,a,facts,{start,end,shiftStart=start-24*hour,fi
     });
     if(replied&&e.atMs>=start)confirmed++;
     let action=null;
-    if(e&&!closed&&!newer.get(a.accountId,uid,e.atMs,end,final?Number.MAX_SAFE_INTEGER:end)){
+    const covered=e && ((Number.isFinite(e.merchantAt) && e.merchantAt>=e.atMs && !rows.length) ||
+      (rows.length && rows.every(r=>r.state==='failed' && r.submitted_at_ms==null &&
+        JSON.parse(r.evidence_json||'{}').reason==='reply_already_present')));
+    if(e&&!closed&&!covered&&!newer.get(a.accountId,uid,e.atMs,end,final?Number.MAX_SAFE_INTEGER:end)){
       const question=kind==='contact_added'&&/价格|费用|报价|多少钱|[?？]|想问|想了解|如何|怎么|吗$/.test(text);
       action=actionFor({kind:reject||(question?'other':kind),confirmed:replied,attempts:rows.length,unsupported,
         thanks:/^(嗯+|好的?|谢谢|收到|了解了|ok)[!！。~～]*$/i.test(text.trim())});
