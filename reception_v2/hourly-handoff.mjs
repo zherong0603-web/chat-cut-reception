@@ -7,7 +7,7 @@ import {DatabaseSync} from 'node:sqlite';
 import {loadAccountConfig} from './account-config.mjs';
 import {verifyNativeHistory} from './sender.mjs';
 import {CARD_CLICK_ACK_TEXT} from './domain.mjs';
-import {classifyIntent,validateFacts} from './responder.mjs';
+import {classifyIntent,validateFacts,returnOrigin} from './responder.mjs';
 import {dayStart,dayMetrics,visualBody} from './handoff-view.mjs';
 import {reportSlots} from './shift-check.mjs';
 const hour=3600000;
@@ -121,9 +121,11 @@ export function readHourlyData(db,a,facts,{start,end,shiftStart=start-24*hour,fi
     const kinds=[kind,...prior.map(customerText=>classifyIntent({customerText,facts,nickname}).kind)];
     const context=[text,...prior].join('\n');
     const unsupported=facts.unsupported_regions.some(v=>context.includes(v));
-    const otherReturn=/(?:非本仓|非你们仓|其他仓|别的仓|不是你们仓).{0,16}(?:退货|退件)|(?:退货|退件).{0,16}(?:非本仓|非你们仓|其他仓|别的仓|不是你们仓)/s.test(context);
+    const origin=returnOrigin(text,history);
+    const otherReturn=origin==='outside';
     const closed=meta?.state==='stopped'||kinds.includes('refusal');
-    const reject=kinds.find(v=>['personal_shipping','peer_cooperation','unsupported_business'].includes(v));
+    const reject=kinds.find((v,i)=>['personal_shipping','peer_cooperation','unsupported_business'].includes(v)
+      && !(i>0&&origin==='own'&&v==='unsupported_business'&&returnOrigin(prior[i-1])==='outside'));
     const excluded=closed||otherReturn||unsupported||reject||kind==='buyer_pending';
     const rows=e?attempts.all(a.accountId,uid,e.turnId,e.atMs,CARD_CLICK_ACK_TEXT):[];
     const replied=rows.some(row=>{

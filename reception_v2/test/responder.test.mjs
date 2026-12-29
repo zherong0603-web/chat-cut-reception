@@ -280,3 +280,41 @@ test('consumer purchases need no marketplace name and cannot override a later se
  const current={isCustomerText:true,text:'现在我们公司要用美国仓一件代发',platformTimeMs:900000};
  assert.equal(composeReply({customerText:current.text,history:[...old,current],facts,conversationId:'store'}).offerCard,true);
 });
+
+test('returns from another warehouse never receive a contact invite, including questions about price',()=>{
+  for(const customerText of ['美国海外仓收非本仓发出的退货吗','退件不是你们仓发出的怎么报价','非你们仓发货的退件可以收吗','别的仓发的退货怎么收费']){
+    const intent=classifyIntent({customerText,facts});
+    assert.equal(intent.kind,'unsupported_business',customerText);
+    const reply=composeReply({customerText,facts,conversationId:'returns'});
+    assert.equal(reply.offerCard,false);
+    assert.equal(reply.nextState,'stopped');
+    assert.doesNotMatch(reply.text,/加我|企微|名片/);
+  }
+  for(const customerText of ['我在你们仓发的，退货可以重新入库吗','想问海外仓的退货服务','美国仓一件代发报价']){
+    assert.notEqual(classifyIntent({customerText,facts}).kind,'unsupported_business',customerText);
+  }
+});
+test('return source is distinct from a destination, a negation, or an explicit correction',()=>{
+  const cases=[
+    ['不是你们的仓发出的退货怎么收费','',true],
+    ['不是由你们仓发的退货怎么收费','',true],
+    ['不是在你们仓发的退货可以收吗','',true],
+    ['不是你们发货的退件能收吗','',true],
+    ['退货是其他的仓库发出的','',true],
+    ['不是要退货，是你们仓发的订单','',false],
+    ['退货能收吗','不是你们仓发的',true],
+    ['非你们仓发货','退货能收吗',true],
+    ['非本仓发的。退货怎么收费','',true],
+    ['是你们仓发的，不是别的仓发的，退货可以收吗','',false],
+    ['你们仓发的退件能转去别的仓吗','',false],
+    ['不是别的仓，是你们仓发的退货','',false],
+    ['说错了，是你们仓发的退货','非本仓发货',false],
+    ['退件寄回你们仓，货是其他仓发的','',true]
+  ];
+  for(const [customerText,previous,reject] of cases){
+    const history=previous?[{text:previous,isCustomerText:true}]:[];
+    const reply=composeReply({customerText,facts,history,conversationId:'return-check'});
+    assert.equal(reply.intent.kind==='unsupported_business',reject,customerText);
+    if(reject) assert.equal(reply.offerCard,false);
+  }
+});

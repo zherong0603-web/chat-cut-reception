@@ -52,11 +52,34 @@ function shoppingIntent(text, facts, history) {
 const peerProfilePattern = /(?:全美.{0,8}提柜.{0,8}卡派|提柜.{0,8}卡派|尾程.{0,8}提拆派|尾程服务|货代|国际物流|跨境物流|海外仓服务|海外仓|供应链管理|供应链公司|物流公司|logistics|freight\s*forward(?:er|ing)|overseas\s*warehouse|supply\s*chain)/i;
 const peerProviderPattern = /(?:我是|我们是|我司|我们公司)(?:做|提供|主营)[^，。；,;\n]{0,28}(?:货代|国际物流|跨境物流|海外仓服务|供应链|物流服务|尾程提拆派|尾程派送服务|卡派服务|清关服务)/i;
 const peerCooperationPattern = /合作|渠道方|渠道合作|找渠道|渠道资源|代理合作|资源对接|同行(?:交流|合作|资源)?/i;
-const unsupportedBusinessPattern = /(?:找货盘|货盘资源|要货盘|同行货盘)|(?:个人|私人).{0,8}(?:转运|快递|寄件|邮寄|包裹)|自发货(?:退件)?|移仓.{0,8}换标|换标|其他.{0,8}仓.{0,12}退货|退货.{0,10}(?:其他仓|别的仓)/i;
+const unsupportedBusinessPattern = /(?:找货盘|货盘资源|要货盘|同行货盘)|(?:个人|私人).{0,8}(?:转运|快递|寄件|邮寄|包裹)|自发货(?:退件)?|移仓.{0,8}换标|换标/i;
 
 export function isPeerProfile(nickname){return peerProfilePattern.test(String(nickname||''));}
 export function isPeerCooperation(text,nickname=''){const value=String(text||'');return peerCooperationPattern.test(value)||peerProviderPattern.test(value)||(isPeerProfile(nickname)&&Boolean(value.trim()));}
-export function isUnsupportedBusiness(text){return unsupportedBusinessPattern.test(String(text||''));}
+// Use the last explicit shipping origin, not the destination of a return.
+export function returnOrigin(text,history=[]){
+  const messages=(history||[]).filter(m=>m?.isCustomerText&&m.text?.trim()&&m.text.trim()!==text.trim())
+    .slice(-3).map(m=>m.text);
+  const context=[...messages,text].join('\n').replace(/\s+/g,'');
+  if(!/退货|退件/.test(context))return null;
+  const sources=/(?:(?:并?不是|并?非|不)(?:由|从|在|经)?|不属于)?(?:(?:你们的?|本|贵|你|别的|其他的?|其它的?|另一家|别家)(?:海外)?仓(?:库)?|你们(?=发出|发货|发的|寄出|寄的|出库))(?:发出|发货|发的|发走|寄出|寄的|出库)?/g;
+  let origin=null;
+  for(const match of context.matchAll(sources)){
+    const phrase=match[0], before=context.slice(0,match.index);
+    if(/(?:转|寄|送|退|发|运|调|回)(?:回|往|去|到|至|给)$/.test(before))continue;
+    if(!/退货|退件/.test(context.slice(Math.max(0,match.index-22),match.index+phrase.length+22)))continue;
+    const other=/别的|其他|其它|另一家|别家/.test(phrase);
+    const negative=/^(?:并?不|并?非)/.test(phrase);
+    if(other&&negative)continue;
+    if(!other&&!negative&&!/发出|发货|发的|发走|寄出|寄的|出库/.test(phrase))continue;
+    origin=other||negative?'outside':'own';
+  }
+  return origin;
+}
+export function isUnsupportedBusiness(text){
+  const value=String(text||'');
+  return unsupportedBusinessPattern.test(value)||returnOrigin(value)==='outside';
+}
 
 export function validateFacts(facts) {
   if (!facts || typeof facts !== 'object') throw new Error('invalid_facts');
@@ -86,7 +109,7 @@ export function classifyIntent({ customerText, facts, history = [], nickname = '
   const context=customerContext(text,history);
   if (isRefusal(text)) return { kind: 'refusal', confidence: 1 };
   if (isPeerCooperation(context,nickname)) return { kind: 'peer_cooperation', confidence: 1 };
-  if (isUnsupportedBusiness(context)) return { kind: 'unsupported_business', confidence: 1 };
+  if (unsupportedBusinessPattern.test(context)||returnOrigin(text,history)==='outside') return { kind: 'unsupported_business', confidence: 1 };
   if (text.split('\n').some(line => supportWaitingPattern.test(line.trim()))) return { kind: 'support_waiting', confidence: 1 };
   if (isContactAdded(text)) return { kind: 'contact_added', confidence: 1 };
   const buyer=shoppingIntent(text,facts,history);

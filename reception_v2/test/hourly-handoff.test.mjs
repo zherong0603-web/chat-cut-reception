@@ -264,3 +264,11 @@ test('visible merchant response prevents duplicate manual work but is not an aut
  assert.equal(confirmed,0);
  assert.equal(tasks.length,0);
 });
+test('a transfer destination or corrected return source does not hide a genuine buyer',t=>{
+ for(const words of [['你们仓发的退件能转去别的仓吗'],['其他仓退货','说错了，是你们仓发的退货']]){
+  const {event,uid,read,added}=withStore(t);
+  words.forEach((text,i)=>event(uid,'CUSTOMER_MESSAGE',sample.start+i*1000,text));
+  added(uid,sample.start+6000);
+  assert.equal(read().tasks[0]?.follow,true,words.join(','));
+ }
+});
