@@ -69,7 +69,7 @@ export function compactActions({end},slots,team={}){
   const lines=[];
   const note=team.clarification;
   if(note?.end===end && typeof note.text==='string' && note.text.length<=260 &&
-      !/[:：]\/\/|[a-z0-9]\.[a-z]{2,}|[<>@[\]()!]|(?:\d[ \t.-]*){7}|cUserId/i.test(note.text.normalize('NFKC')))lines.push(note.text);
+      !/[:：]\/\/|[a-z0-9]\.[a-z]{2,}|[<>@\[\]!]|(?:\d[ \t.-]*){7}|cUserId/i.test(note.text.normalize('NFKC')))lines.push(note.text);
   const work=slots.filter(s=>!s.missing).flatMap(s=>s.tasks
     .filter(t=>!t.excluded&&(t.follow||t.urgent||(t.action&&(!t.pending||t.topic))))
     .map(t=>({...t,name:s.name})));

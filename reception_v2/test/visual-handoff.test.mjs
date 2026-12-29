@@ -158,7 +158,7 @@ test('the chart fallback uses only entrants and never assigns missing delivery e
  assert.doesNotMatch(msg,/开口 6 人|已加企微 6 人|回复待查/);
 });
 test('a clarification is confined to the intended report and cannot bring back unsafe links',()=>{
- const notice={...team,clarification:{end,text:'上次的时间指客户发言。'}};
+ const notice={...team,clarification:{end,text:'某公司（ABC）仓库上次的时间指客户发言。'}};
  assert.match(compactActions(window,[slot()],notice),/客户发言/);
  assert.equal(compactActions({...window,end:end+hour},[slot()],notice),'');
  for(const value of ['https://example.invalid/','example.com/a','123-4567-8900','１２３ ４５６７ ８９００']){
