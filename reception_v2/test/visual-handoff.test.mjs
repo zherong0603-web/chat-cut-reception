@@ -37,13 +37,13 @@ test('sum per account, no identities in an image, partial results flag gaps, nev
  assert.equal(partial.rows[1].day,null);assert.equal(partial.available,2);
  assert.equal(chartData(window,[{name:'a',missing:true}],[]).today,null);
 });
-test('compact tasks include one link per person, separate business refusal and no reminder boilerplate',()=>{
+test('compact tasks omit refusals, URLs and reminder boilerplate',()=>{
  const a=slot('甲');
- a.tasks=[{uid:'a'.repeat(24),action:'非本仓退货不接。请核对原回复，不要重发。',pending:true,time:'11:29',late:'13:17'},
+ a.tasks=[{uid:'a'.repeat(24),action:'非本仓退货不接。请核对原回复，不要重发。',pending:true,excluded:true,time:'11:29',late:'13:17'},
  {uid:'b'.repeat(24),follow:true,time:'13:32',addedTime:'13:33',topic:'询价'}];
  const msg=compactActions(window,[a],team);
- assert.match(msg,/当班同事/);assert.match(msg,/非本仓|其他仓/);assert.match(msg,/勿重发|不要重发/);
- assert.equal(msg.split('cUserId=').length,3);assert.doesNotMatch(msg,/已处理的客户|本小时暂无|常规同事/);
+ assert.match(msg,/当班同事/);assert.doesNotMatch(msg,/非本仓|其他仓|勿重发|不要重发/);assert.match(msg,/首次确认已加企微 13:33/);
+ assert.doesNotMatch(msg,/cUserId=|https?/);assert.doesNotMatch(msg,/已处理的客户|本小时暂无|常规同事/);
  assert.equal(compactActions(window,[slot()],team),'');
 });
 test('static preview renders an actual PNG when the local reporting runtime is installed',{skip:process.platform!=='darwin'},()=>{
@@ -108,12 +108,12 @@ test('a read just before 09:00 cannot confirm active duty after the close',()=>{
  assert.match(recoveryText(account,result,close-500),/已恢复接待/);
  assert.match(recoveryText(account,result,close+1000),/休班/);
 });
-test('one shared customer link preserves both account names without duplicate URLs',()=>{
- const rows=['甲仓','乙仓'].map(name=>({...slot(name),tasks:[{uid:'1'.repeat(24),time:'12:03',action:'查回复'}]}));
+test('one customer in two accounts keeps both labels without ambiguous URLs',()=>{
+ const rows=['甲仓','乙仓'].map(name=>({...slot(name),tasks:[{uid:'1'.repeat(24),messageAt:start+12*hour,nickname:'同名访客',action:'查回复'}]}));
  const text=compactActions(window,rows,team);
  assert.match(text,/甲仓/);assert.match(text,/乙仓/);
- assert.equal(text.split('cUserId=').length-1,1);
- assert.match(text,/切换账号/);
+ assert.doesNotMatch(text,/https?|cUserId/);
+ assert.equal(text.split('同名访客').length-1,2);
 });
 test('the actual private message rechecks duty after looking up the owner at shift end',t=>{
  const dir=mkdtempSync(path.join(os.tmpdir(),'login-cutoff-'));
@@ -135,4 +135,57 @@ test('the actual private message rechecks duty after looking up the owner at shi
  };
  const status=confirmLogin({accountName:'甲',accountId:'a',runtimeDir:dir},result,{dir,call,now:()=>at});
  assert.equal(status,'accepted');assert.match(body,/休班/);assert.doesNotMatch(body,/恢复接待/);
+});
+test('staff receives one qualified handoff with an account and labelled times, without diagnostic tasks or links',()=>{
+ const row=slot('乙仓');
+ row.tasks=[
+   {uid:'1'.repeat(24),nickname:'访客甲',messageAt:start+hour,follow:true,addedTime:'10:52',topic:'退货咨询',action:'核对',pending:true},
+   {uid:'2'.repeat(24),nickname:'供方',messageAt:start+2*hour,action:'核对',pending:true,excluded:true,topic:'代发咨询'},
+   {uid:'3'.repeat(24),nickname:'转运',action:'个人转运',excluded:true},
+   {uid:'4'.repeat(24),nickname:'退件',action:'非本仓',excluded:true}
+ ];
+ const msg=compactActions(window,[row],team);
+ assert.match(msg,/乙仓.*访客甲/);
+ assert.match(msg,/客户最后发言.*01:00/);
+ assert.match(msg,/首次确认已加企微.*10:52/);
+ assert.doesNotMatch(msg,/供方|转运|退件|代发咨询|核对|https?|cUserId|漏回/);
+ assert.equal(compactActions(window,[{...row,tasks:row.tasks.slice(1)}],team),'');
+});
+test('the chart fallback uses only entrants and never assigns missing delivery evidence to staff',async()=>{
+ const {visualBody}=await import('../handoff-view.mjs');
+ const msg=visualBody(window,[slot('甲'),slot('乙'),slot('丙')],team,'/dev/null/test.png');
+ assert.match(msg,/进线 9 人.*开口 3 人.*留资 3 人/);
+ assert.doesNotMatch(msg,/开口 6 人|已加企微 6 人|回复待查/);
+});
+test('a clarification is confined to the intended report and cannot bring back unsafe links',()=>{
+ const notice={...team,clarification:{end,text:'上次的时间指客户发言。'}};
+ assert.match(compactActions(window,[slot()],notice),/客户发言/);
+ assert.equal(compactActions({...window,end:end+hour},[slot()],notice),'');
+ for(const value of ['https://example.invalid/','example.com/a','123-4567-8900','１２３ ４５６７ ８９００']){
+   notice.clarification.text=value;
+   assert.equal(compactActions(window,[slot()],notice),'');
+ }
+});
+test('separators, full width digits, URLs and Markdown cannot introduce contact data into a locator',async()=>{
+ const {displayNickname}=await import('../handoff-view.mjs');
+ for(const n of ['123-4567-8900','１２３ ４５６７ ８９００','http://example.invalid','[a](bad)','@all','1.2.3.4.5.6.7.8'])
+   assert.doesNotMatch(displayNickname(n),/[0-9０-９]|http|bad|all/);
+});
+test('a first verified addition after entry also counts as a lead even with an earlier phone',t=>{
+ const db=new DatabaseSync(':memory:'); t.after(()=>db.close());
+ db.exec('CREATE TABLE events(account_id,conversation_id,type,platform_time_ms,detected_at_ms); CREATE TABLE contacts(account_id,conversation_id,kind,source,verified,observed_at_ms)');
+ db.prepare('INSERT INTO events VALUES(?,?,?,?,?)').run('a','same','NEW_VISITOR',start+400,start+401);
+ const add=db.prepare('INSERT INTO contacts VALUES(?,?,?,?,?,?)');
+ add.run('a','same','phone','text',1,start-100);
+ add.run('a','same','wecom_added','profile',1,start+500);
+ assert.deepEqual(dayMetrics(db,'a',end),{cohortOpen:0,cohortLead:1,cohortAdded:1,leads:1});
+});
+
+test('unverified sends keep a no-resend instruction even for urgent requests and returns',()=>{
+ for(const extra of [{urgent:true},{returnCheck:true,follow:true}]){
+   const text=compactActions(window,[{...slot(),tasks:[{...extra,action:'核实',pending:true,messageAt:start+hour}]}],team);
+   assert.match(text,/先查企微|先看私信/);
+   assert.match(text,/勿重发/);
+   assert.doesNotMatch(text,/请优先联系|先问是否/);
+ }
 });

@@ -24,9 +24,9 @@ export function dayMetrics(db,accountId,end,final=false){
   const entered=new Map(people.filter(p=>p.entered!=null).map(p=>[p.uid,p.entered]));
   const inGroup=(p,at)=>at!=null && at>=entered.get(p.uid);
   return {cohortOpen:people.filter(p=>inGroup(p,p.spoke)).length,
-    cohortLead:leads.filter(p=>inGroup(p,p.firstLead)).length,
+    cohortLead:leads.filter(p=>inGroup(p,p.firstLead)||inGroup(p,p.firstAdded)).length,
     cohortAdded:leads.filter(p=>inGroup(p,p.firstAdded)).length,
-    leads:leads.filter(p=>p.firstLead>=start).length};
+    leads:leads.filter(p=>p.firstLead>=start||p.firstAdded>=start).length};
 }
 
 function metrics(s,day=false){
@@ -34,7 +34,7 @@ function metrics(s,day=false){
   const counters={visitors,opened,added,confirmed,check:opened-confirmed};
   if(day)for(const k of ['leads','cohortOpen','cohortLead','cohortAdded'])counters[k]=s[k];
   if(Object.values(counters).some(n=>!Number.isSafeInteger(n)||n<0)||
-    (day && (s.cohortOpen>Math.min(opened,visitors)||s.cohortLead>Math.min(visitors,s.leads)||s.cohortAdded>Math.min(visitors,added))))
+    (day && (s.cohortOpen>Math.min(opened,visitors)||s.cohortLead>Math.min(visitors,s.leads)||s.cohortAdded>Math.min(s.cohortLead,added))))
     throw Error('invalid_summary');
   return counters;
 }
@@ -54,30 +54,41 @@ export function chartData({start,end},slots,interruptions=[]){
     stale:available.filter(s=>!s.fresh).map(s=>s.name)};
 }
 
+// Direct inbox URLs do not select the merchant account. Keep a plain locator instead.
+export function displayNickname(raw){
+  const name=String(raw||'').normalize('NFKC').trim();
+  if(!name || name.replace(/[^\p{N}]/gu,'').length>=7 || /(?:https?|www\.|[0-9]{7}|@|[\[\]()<>]|\p{C})/iu.test(name))return '按时间查找';
+  return [...name.replace(/[^\p{L}\p{N} ]/gu,'')].slice(0,24).join('')||'按时间查找';
+}
+function describeTime(ms,end){
+  const prefix=date(ms)===date(end-1)?'':date(ms).slice(5)+' ';
+  return prefix+clock(ms);
+}
 export function compactActions({end},slots,team={}){
   const operator=team.operators?.[date(end)]||team.defaultOperator||'社群运营';
-  const todo=slots.flatMap(s=>s.tasks.map(t=>({...t,name:s.name})));
-  if(!todo.length)return '';
-  const linked=new Set(), links=[],checks=todo.filter(t=>t.action),follow=todo.filter(t=>t.follow);
-  if(checks.length)links.push('**核对回复 '+checks.length+' 条'+(checks.some(t=>t.pending)?'，勿重发':'')+'**');
-  for(const t of [...checks,...follow.filter(t=>!t.action)]){
-    if(!/^[a-f0-9]{24}$/.test(t.uid))throw Error('invalid_customer_link');
-    if(!t.action && !links.some(l=>l.startsWith('**确认跟进')))links.push('**确认跟进 '+follow.filter(f=>!f.action).length+' 条**');
-    const desc=t.action?.includes('非本仓')?'其他仓退货不接，勿发卡':
-      t.action?.includes('个人转运')?'个人转运不接，勿发卡':
-      t.action?.includes('同行')?'同行合作婉拒，勿发卡':
-      t.action?.includes('不承接')?'业务不接，勿发卡':
-      t.action?.includes('催')?'客户催回复':t.action?(t.pending?t.topic||(!t.follow?'核对原回复':''):'查看是否已回'):t.topic;
-    const info=[desc,t.follow?'已加企微':''].filter(Boolean).join('，');
-    const label=(t.action?t.time:t.addedTime||t.time)+' '+t.name;
-    const target=linked.has(t.uid)?label+'（同一客户，请切换账号）':
-      '['+label+'](https://sxt.xiaohongshu.com/im/multiCustomerService?cUserId='+t.uid+')';
-    linked.add(t.uid);
-    links.push(target+' '+info);
+  const lines=[];
+  const note=team.clarification;
+  if(note?.end===end && typeof note.text==='string' && note.text.length<=260 &&
+      !/[:：]\/\/|[a-z0-9]\.[a-z]{2,}|[<>@[\]()!]|(?:\d[ \t.-]*){7}|cUserId/i.test(note.text.normalize('NFKC')))lines.push(note.text);
+  const work=slots.filter(s=>!s.missing).flatMap(s=>s.tasks
+    .filter(t=>!t.excluded&&(t.follow||t.urgent||(t.action&&(!t.pending||t.topic))))
+    .map(t=>({...t,name:s.name})));
+  if(work.length){
+    const who=team.reader?team.reader+'，':'';
+    lines.push(who+'请和'+operator+'确认以下 '+work.length+' 条咨询是否已接上。');
   }
-  const who=team.reader?team.reader+'，':'';
-  const intro=follow.length?who+'请确认'+operator+'是否已接上客户。':who+'请和'+operator+'核对以下对话。';
-  return [intro,...links].join('\n\n');
+  for(const t of work.sort((a,b)=>Number(!!b.urgent)-Number(!!a.urgent))){
+    const time=[];
+    if(Number.isFinite(t.messageAt))time.push('客户最后发言 '+describeTime(t.messageAt,end));
+    if(t.follow&&t.addedTime)time.push('首次确认已加企微 '+t.addedTime);
+    const title='**'+t.name+' · '+displayNickname(t.nickname)+'**';
+    const action=t.pending&&t.action?
+      (t.urgent?'客户在催。':'')+(t.follow?'先查企微跟进记录':'先看私信记录')+'，勿重发。'+(t.returnCheck?'需确认是否由我仓发货。':''):
+      t.urgent?'客户在催，请优先联系。':t.returnCheck?'先问是否由我仓发货，其他仓退货不接。':
+      t.follow?'请在企微确认需求和所在地区。':'先看私信，确认还没人回再接待。';
+    lines.push([title,time.join('，'),[t.topic,action].filter(Boolean).join('。')].filter(Boolean).join('  \n'));
+  }
+  return lines.join('\n\n');
 }
 export function drawChart(data){
   return execFileSync(process.platform==='darwin'?'/usr/bin/python3':'python3',
@@ -87,7 +98,7 @@ export function drawChart(data){
 export function visualBody(window,slots,team,file,actions=compactActions(window,slots,team)){
   const data=chartData(window,slots,team.interruptions);
   const partial=data.available<slots.length;
-  const title=data.today?(partial?'已核对 '+data.available+' 个号':'三号合计')+' · 进线 '+data.today.visitors+' 人，开口 '+data.today.opened+' 人，已加企微 '+data.today.added+' 人':'三个账号数据待核对';
+  const title=data.today?(partial?'已核对 '+data.available+' 个号':'三号合计')+' · 进线 '+data.today.visitors+' 人，其中开口 '+data.today.cohortOpen+' 人，留资 '+data.today.cohortLead+' 人':'三个账号数据待核对';
   const block=actions?'\n\n'+actions:'';
   if(!data.today)return title+block;
   try{
@@ -96,10 +107,10 @@ export function visualBody(window,slots,team,file,actions=compactActions(window,
     fs.writeFileSync(file,image,{flag:'wx',mode:0o600});
     return '!['+title+'](./'+file+')'+block;
   }catch{
-    const rows=data.rows.map(r=>r.name+'  '+(r.day?[r.day.visitors,r.day.opened,r.day.added,r.day.check].join(' / '):'待核实'));
+    const rows=data.rows.map(r=>r.name+'  '+(r.day?[r.day.visitors,r.day.cohortOpen,r.day.cohortLead,r.day.cohortAdded].join(' / '):'待核实'));
     return [data.date+' 00:00 至 '+data.until+'（北京时间）',title,
-      '进线 / 开口 / 已加企微 / 回复待查（人）',...rows,
-      data.from+' 至 '+data.until+' 进线 '+data.period.visitors+' 人，开口 '+data.period.opened+' 人，已加企微 '+data.period.added+' 人',
+      '今日进线 / 其中开口 / 留资 / 已加企微（人）',...rows,
+      data.from+' 至 '+data.until+' 进线 '+data.period.visitors+' 人',
       ...data.gaps.map(s=>s+' 记录可能不全'),...data.stale.map(s=>s+' 读信待核实')].join('  \n')+block;
   }
 }

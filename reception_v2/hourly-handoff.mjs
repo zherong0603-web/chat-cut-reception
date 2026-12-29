@@ -7,8 +7,8 @@ import {DatabaseSync} from 'node:sqlite';
 import {loadAccountConfig} from './account-config.mjs';
 import {verifyNativeHistory} from './sender.mjs';
 import {CARD_CLICK_ACK_TEXT} from './domain.mjs';
-import {classifyIntent,validateFacts} from './responder.mjs';
-import {dayStart,dayMetrics,visualBody} from './handoff-view.mjs';
+import {classifyIntent,validateFacts,isPeerCooperation} from './responder.mjs';
+import {dayStart,dayMetrics,visualBody,compactActions} from './handoff-view.mjs';
 import {reportSlots} from './shift-check.mjs';
 const hour=3600000;
 const clock=ms=>new Date(ms+8*hour).toISOString().slice(11,16);
@@ -66,7 +66,8 @@ export function readSlot(dir,name,window){
 // Assign delayed imports to one digest, preserving their actual platform time.
 export function readHourlyData(db,a,facts,{start,end,shiftStart=start-24*hour,final=false}){
   const events=db.prepare(`SELECT e.conversation_id uid,e.type,e.platform_time_ms atMs,
-    e.detected_at_ms seen,e.event_id eventId,t.turn_id turnId,i.text
+    e.detected_at_ms seen,e.event_id eventId,
+    json_extract(e.evidence_json,'$.merchant_reply_at_ms') merchantAt,t.turn_id turnId,i.text
     FROM events e
     LEFT JOIN turn_inbound_events i ON i.event_id=e.event_id
     LEFT JOIN turns t ON t.turn_id=i.turn_id AND t.account_id=e.account_id AND t.conversation_id=e.conversation_id
@@ -123,7 +124,7 @@ export function readHourlyData(db,a,facts,{start,end,shiftStart=start-24*hour,fi
     const otherReturn=/(?:非本仓|非你们仓|其他仓|别的仓|不是你们仓).{0,16}(?:退货|退件)|(?:退货|退件).{0,16}(?:非本仓|非你们仓|其他仓|别的仓|不是你们仓)/s.test(context);
     const closed=meta?.state==='stopped'||kinds.includes('refusal');
     const reject=kinds.find(v=>['personal_shipping','peer_cooperation','unsupported_business'].includes(v));
-    const excluded=closed||otherReturn||unsupported||reject;
+    const excluded=closed||otherReturn||unsupported||reject||kind==='buyer_pending';
     const rows=e?attempts.all(a.accountId,uid,e.turnId,e.atMs,CARD_CLICK_ACK_TEXT):[];
     const replied=rows.some(row=>{
       const receipt=JSON.parse(row.evidence_json||'null');
@@ -132,7 +133,10 @@ export function readHourlyData(db,a,facts,{start,end,shiftStart=start-24*hour,fi
     });
     if(replied&&e.atMs>=start)confirmed++;
     let action=null;
-    if(e&&!closed&&!newer.get(a.accountId,uid,e.atMs,end,final?Number.MAX_SAFE_INTEGER:end)){
+    const covered=e && ((Number.isFinite(e.merchantAt) && e.merchantAt>=e.atMs && !rows.length) ||
+      (rows.length && rows.every(r=>r.state==='failed' && r.submitted_at_ms==null &&
+        JSON.parse(r.evidence_json||'{}').reason==='reply_already_present')));
+    if(e&&!closed&&!covered&&!newer.get(a.accountId,uid,e.atMs,end,final?Number.MAX_SAFE_INTEGER:end)){
       const question=kind==='contact_added'&&/价格|费用|报价|多少钱|[?？]|想问|想了解|如何|怎么|吗$/.test(text);
       action=actionFor({kind:reject||(question?'other':kind),confirmed:replied,attempts:rows.length,unsupported,
         thanks:/^(嗯+|好的?|谢谢|收到|了解了|ok)[!！。~～]*$/i.test(text.trim())});
@@ -144,9 +148,13 @@ export function readHourlyData(db,a,facts,{start,end,shiftStart=start-24*hour,fi
     }
     const follow=added.has(uid)&&!excluded;
     if(!action&&!follow)continue;
-    const topic=/代发/.test(context)?'代发咨询':/报价|价格|费用|多少钱/.test(context)?'询价':'';
+    const peer=reject==='peer_cooperation'||isPeerCooperation(context,nickname);
+    const returnCheck=!otherReturn&&/退货|退件/.test(context);
+    const topic=peer?'同行合作':otherReturn?'其他仓退货':returnCheck?'退货咨询':
+      /代发/.test(context)?'代发咨询':/报价|价格|费用|多少钱/.test(context)?'询价':'';
     tasks.push({uid,time:clock(e?.atMs??added.get(uid)),action,follow,topic,old,pending:rows.length>0,
-      addedTime:follow?clock(added.get(uid)):null,
+      nickname,messageAt:e?.atMs,excluded:Boolean(excluded||peer),returnCheck,
+      urgent:kind==='support_waiting'&&!!action,addedTime:follow?clock(added.get(uid)):null,
       late:e&&e.atMs<start?clock(e.seen):null});
   }
   return {visitors:visitors.size,opened:opened.size,added:added.size,oldAdded,confirmed,tasks};
@@ -159,22 +167,15 @@ export function collectSlots(window,accounts=reportSlots(),read=readSlot){
 }
 const shanghaiDay=ms=>new Date(ms+8*hour).toISOString().slice(0,10);
 export function formatSummary({start,end},slots,team={}){
-  const owner=team.operators?.[shanghaiDay(end)]||team.defaultOperator||'社群运营';
   const reader=team.reader?team.reader+'，':'';
   const date=shanghaiDay(start).slice(5).split('-').map(Number);
   const parts=['**小红书接待战报｜'+date[0]+' 月 '+date[1]+' 日 '+clock(start)+' 至 '+
     (clock(end)==='00:00'?'24:00':clock(end))+'（北京时间）**'];
   const available=slots.filter(s=>!s.missing);
-  const work=available.flatMap(s=>s.tasks.map(t=>({...t,name:s.name})))
-    .sort((a,b)=>Number(!!b.action)-Number(!!a.action));
-  const checks=work.filter(t=>t.action).length,handovers=work.filter(t=>t.follow).length;
-  const todo=[];
-  if(checks)todo.push('请核对 '+checks+' 条回复');
-  if(handovers)todo.push((checks?'另有 ':'有 ')+handovers+' 位客户已加企微，请确认'+owner+'是否接上');
+  const todo=compactActions({end},available,team);
+  if(todo)parts.push(todo);
   const partial=available.length<slots.length;
   if(!available.length)parts.push(reader+'本小时数据未核实。');
-  else if(todo.length)parts.push(reader+todo.join('，')+'。'+(handovers?'':'本班接待由'+owner+'负责。'));
-  else parts.push(reader+'本班接待由'+owner+'负责。'+'本小时记录中暂无新增待办。');
   if(partial&&available.length)parts.push('已核对 '+available.length+' 个账号，进线 '+
     available.reduce((n,s)=>n+s.visitors,0)+' 人，开口 '+available.reduce((n,s)=>n+s.opened,0)+' 人。');
   slots.forEach((s,i)=>{
@@ -185,26 +186,10 @@ export function formatSummary({start,end},slots,team={}){
       counts.push((s.visitors?'进线 '+s.visitors+' 人':'未记录新进线')+'，开口 '+s.opened+' 人');
       if(s.opened&&s.confirmed)counts.push(s.confirmed+' 人最后一句已确认回复');
     }else counts.push('本小时暂无进线或开口记录');
-    const unconfirmed=s.tasks.filter(t=>t.action&&!t.late&&t.pending).length;
-    const missing=s.tasks.filter(t=>t.action&&!t.late&&!t.pending).length;
-    if(missing)counts.push(missing+' 人未查到自动回复');
-    if(unconfirmed)counts.push(unconfirmed+' 人需核对回复');
     if(s.added)counts.push('首次确认 '+s.added+' 人已加企微'+(s.oldAdded?'（老客 '+s.oldAdded+' 人）':''));
-    const late=s.tasks.filter(t=>t.late).length;
-    if(late)counts.push('另有 '+late+' 条早前咨询待核对');
     if(!s.fresh)counts.push('暂未核实读信状态');
     parts.push(title+'  \n'+counts.join('，')+'。');
   });
-  if(work.length)parts.push('**请优先处理**');
-  for(const t of work){
-    const notes=[];
-    if(t.late)notes.push('早前咨询，'+t.late+' 才记录到。');
-    if(t.action)notes.push((!t.follow&&t.topic&&!t.action.includes('不接')?t.topic+'。':'')+t.action);
-    if(t.follow)notes.push((t.old?'老客':'')+t.topic+(t.old||t.topic?'，':'')+(t.addedTime===t.time?'':t.addedTime+' ')+'已确认加企微。请核对'+owner+'是否已接上，不用再发卡。');
-    parts.push('**'+t.time+'｜'+t.name+'**  \n'+notes.join('')+
-      '  \n[查看客户对话](https://sxt.xiaohongshu.com/im/multiCustomerService?cUserId='+t.uid+')');
-  }
-  if(work.length)parts.push('已处理的客户直接跳过。');
   return parts.join('\n\n');
 }
 function call(args){
@@ -245,7 +230,7 @@ function main(){
   if(dry){
     const plan=call([...args,'--dry-run']);
     if(!validPreview(plan,body.startsWith('![')))throw Error('invalid_plan');
-    console.log(body.replace(/cUserId=[a-f0-9]+/g,'cUserId=hidden'));
+    console.log(body.split('\n')[0]);
     return;
   }
   if(process.argv[2]!=='--deliver'||hourWindow(Date.now(),pin)?.end!==window.end)return;
