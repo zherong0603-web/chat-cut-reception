@@ -409,13 +409,14 @@ test('supervised login loss retains one owner, backs off and resumes only after 
 test('only cold boot after this account timed out can finish after 60s without a second browser',async t=>{
   t.mock.timers.enable({apis:['setTimeout','setInterval']});
   for(const [account,error,deadline] of [['a','browser_open_timeout',150000],['a','sidebar_read_timeout',150000],
+      ['a','page_goto:_Timeout_20000ms_exceeded__Call_log',150000],
       ['b','browser_open_timeout',60000],['a','auth_required',60000]]){
     const dir=root(), delayed=Promise.withResolvers();
-    let opens=0,sweeps=0;
+    let opens=0,sweeps=0,slow;
     const previous={account_id:account,error,running:false,last_successful_sidebar_read_at:null};
     fs.writeFileSync(path.join(dir,'reception-v2-health.json'),JSON.stringify(previous));
     const daemon=createRuntime({runtimeDir:dir,accountId:'a',armed:true,initialRelease:()=>{},deps:{
-      launchBrowser:async()=>{opens++;return delayed.promise;},closeBrowser:async()=>{},onSupervisedRecovery:()=>{},
+      launchBrowser:async options=>{opens++; slow=options?.recovering;return delayed.promise;},closeBrowser:async()=>{},onSupervisedRecovery:()=>{},
       orchestrator:{sweepVisibleOverdue:async()=>{sweeps++;return {successfulRead:true}}}
     }});
     try{
@@ -437,6 +438,7 @@ test('only cold boot after this account timed out can finish after 60s without a
         assert.equal(sweeps,0);
       }
       assert.equal(opens,1);
+      assert.equal(slow,deadline===150000);
     }finally{
       delayed.resolve({});await daemon.stop();
       fs.rmSync(dir,{recursive:true,force:true});

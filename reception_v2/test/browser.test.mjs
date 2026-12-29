@@ -259,6 +259,16 @@ test('only an active, hydrated and scoped thread avoids the repeated click',asyn
   }
 });
 
+test('cold recovery gives the inbox time to load without weakening admission or retrying navigation',async()=>{
+ const {waitForInbox}=await import('../browser.mjs');
+ for(const recovering of [false,true]){
+   const calls=[];
+   const page={goto:async(url,opts)=>calls.push(opts),locator:()=>({first:()=>({waitFor:async()=>{throw Error('not_ready')}})})};
+   await assert.rejects(waitForInbox(page,'test',recovering),/not_ready/);
+   assert.deepEqual(calls,[{waitUntil:'domcontentloaded',timeout:recovering?65000:20000}]);
+ }
+});
+
 function sendControls(calls,{enabled=true,throws=false}={}){
  const button={count:async()=>1,isEnabled:async()=>enabled,click:async()=>{calls.push('click');if(throws)throw Error('timeout')}};
  const card={locator(){return this},count:async()=>1,hover:async()=>{},getByRole:()=>button};

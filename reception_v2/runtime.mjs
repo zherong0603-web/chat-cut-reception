@@ -111,7 +111,7 @@ export function createRuntime({runtimeDir,accountId,armed=false,pilotOne=false,d
     return managed() ? guardInboxStep(run, ms, reason) : run();
   }
   async function ensureBrowser(budgetMs=60_000) {
-    if (!browser) browser = await connectionStep(() => deps.launchBrowser(), budgetMs, 'browser_open_timeout');
+    if (!browser) browser = await connectionStep(() => deps.launchBrowser({recovering:budgetMs>60_000}), budgetMs, 'browser_open_timeout');
     return browser;
   }
   // Keep the same account lock and notifier while the persistent profile reconnects.
@@ -120,7 +120,8 @@ export function createRuntime({runtimeDir,accountId,armed=false,pilotOne=false,d
     // Only extend the first connection. No polling or send deadlines change.
     const previous=readHealth(runtimeDir);
     const recovering=managed() && previous?.account_id===accountId && previous.running===false &&
-      ['browser_open_timeout','sidebar_read_timeout'].includes(previous.error);
+      (['browser_open_timeout','sidebar_read_timeout'].includes(previous.error) ||
+        /^page_goto:_Timeout_\d+ms_exceeded/.test(previous.error));
     let delay = 5000;
     while (release) {
       try { return await ensureBrowser(recovering && delay===5000 ? 150_000 : 60_000); }

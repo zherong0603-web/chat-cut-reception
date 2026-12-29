@@ -86,9 +86,9 @@ if(command==='login'){
   let lockRelease=null,store=null;try{lockRelease=acquireRuntimeLock(runtime);store=openDatabase(dbPath);importLegacyUnknowns(store,path.join(runtime,'reception.sqlite3'));}catch(error){lockRelease?.();throw error;}
   const notifier=createNotifierStore(runtime,{db:store.db,accountId:ACCOUNT_ID,accountName:ACCOUNT_NAME,card:account.card,personalCard:account.personalCard});const lifecycle={stopping:false};let browser=null, personalBrowser=null;
   const closeBrowserTransport=async()=>{if(browser){const current=browser;browser=null;personalBrowser=null;await current.close();}};
-  const deps={launchBrowser:async()=>{
+  const deps={launchBrowser:async({recovering=false}={})=>{
       assertAccountIsolation(account);
-      browser=await openBrowser({profileDir,headless:true,accountId:ACCOUNT_ID,accountName:ACCOUNT_NAME,card:account.card,replySchedule});
+      browser=await openBrowser({profileDir,headless:true,recovering,accountId:ACCOUNT_ID,accountName:ACCOUNT_NAME,card:account.card,replySchedule});
       personalBrowser=account.personalCard ? browser.withCard(account.personalCard) : null;
       return browser;},
     closeBrowser:async()=>{
