@@ -199,6 +199,8 @@ test('same-minute contact flags without a name or customer message never become 
  const row=slot('仓库');
  row.tasks=['a','b'].map(letter=>({uid:letter.repeat(24),follow:true,addedTime:'13:35'}));
  assert.equal(compactActions(window,[row],team),'');
+ row.tasks[0].nickname='★ ★';
+ assert.equal(compactActions(window,[row],team),'');
  row.tasks[0].nickname='甲访客';
  const body=compactActions(window,[row],team);
  assert.match(body,/甲访客/);

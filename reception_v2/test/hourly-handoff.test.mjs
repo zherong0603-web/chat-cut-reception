@@ -241,6 +241,9 @@ test('a current shift inquiry still needs follow-up when contact is verified the
    event(uid,'CUSTOMER_MESSAGE',sample.start-15*60000,'美国仓报价');
    added(uid,sample.start+1);
    assert.equal(read().tasks.filter(x=>x.follow).length,1);
+   const body=formatSummary(sample,[{name:'甲仓',fresh:true,...read()}],team);
+   assert.match(body,/客户最后发言 12:45:00，首次确认已加企微 13:00/);
+   assert.doesNotMatch(body,/没人回再接待/);
  }
 });
 test('subsecond timestamp drift on duplicated same-turn imports does not create a second action',t=>{

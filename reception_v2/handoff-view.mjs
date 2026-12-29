@@ -60,7 +60,7 @@ const noName='按时间查找';
 export function displayNickname(raw){
   const name=String(raw||'').normalize('NFKC').trim();
   if(!name || name.replace(/[^\p{N}]/gu,'').length>=7 || /(?:https?|www\.|[0-9]{7}|@|[\[\]()<>]|\p{C})/iu.test(name))return noName;
-  return [...name.replace(/[^\p{L}\p{N} ]/gu,'')].slice(0,24).join('')||noName;
+  return [...name.replace(/[^\p{L}\p{N} ]/gu,'')].slice(0,24).join('').trim()||noName;
 }
 export function canLocate(nickname,hasMessage){
   return !!hasMessage || displayNickname(nickname)!==noName;
