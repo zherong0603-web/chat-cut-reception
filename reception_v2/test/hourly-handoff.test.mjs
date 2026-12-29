@@ -102,7 +102,8 @@ function withStore(t){
  return {db,uid,other,event,added,read};
 }
 test('hourly report lists every account, names the substitute on the delivery date only and does not create ambiguous links',t=>{
- const {added,read,uid,other,event}=withStore(t);
+ const {added,read,uid,other,event,db}=withStore(t);
+ db.prepare("INSERT INTO conversations VALUES('unit',?,'访客','active')").run(uid);
  event(uid,'NEW_VISITOR',sample.start-2*hour,'');
  added(uid,sample.start+1000);
  added(uid,sample.start+2000);

@@ -56,14 +56,18 @@ export function chartData({start,end},slots,interruptions=[]){
 }
 
 // Direct inbox URLs do not select the merchant account. Keep a plain locator instead.
+const noName='按时间查找';
 export function displayNickname(raw){
   const name=String(raw||'').normalize('NFKC').trim();
-  if(!name || name.replace(/[^\p{N}]/gu,'').length>=7 || /(?:https?|www\.|[0-9]{7}|@|[\[\]()<>]|\p{C})/iu.test(name))return '按时间查找';
-  return [...name.replace(/[^\p{L}\p{N} ]/gu,'')].slice(0,24).join('')||'按时间查找';
+  if(!name || name.replace(/[^\p{N}]/gu,'').length>=7 || /(?:https?|www\.|[0-9]{7}|@|[\[\]()<>]|\p{C})/iu.test(name))return noName;
+  return [...name.replace(/[^\p{L}\p{N} ]/gu,'')].slice(0,24).join('')||noName;
+}
+export function canLocate(nickname,hasMessage){
+  return !!hasMessage || displayNickname(nickname)!==noName;
 }
 function describeTime(ms,end){
   const prefix=date(ms)===date(end-1)?'':date(ms).slice(5)+' ';
-  return prefix+clock(ms);
+  return prefix+new Date(ms+offset).toISOString().slice(11,19);
 }
 export function compactActions({end},slots,team={}){
   const operator=team.operators?.[date(end)]||team.defaultOperator||'社群运营';
@@ -72,11 +76,11 @@ export function compactActions({end},slots,team={}){
   if(note?.end===end && typeof note.text==='string' && note.text.length<=260 &&
       !/[:：]\/\/|[a-z0-9]\.[a-z]{2,}|[<>@\[\]!]|(?:\d[ \t.-]*){7}|cUserId/i.test(note.text.normalize('NFKC')))lines.push(note.text);
   const work=slots.filter(s=>!s.missing).flatMap(s=>s.tasks
-    .filter(t=>!t.excluded&&(t.follow||t.urgent||(t.action&&(!t.pending||t.topic))))
+    .filter(t=>!t.excluded&&canLocate(t.nickname,Number.isFinite(t.messageAt))&&(t.follow||t.urgent||(t.action&&(!t.pending||t.topic))))
     .map(t=>({...t,name:s.name})));
   if(work.length){
     const who=team.reader?team.reader+'，':'';
-    lines.push(who+'请和'+operator+'确认以下 '+work.length+' 条咨询是否已接上。');
+    lines.push(who+'请和'+operator+'确认以下客户是否已接上。');
   }
   for(const t of work.sort((a,b)=>Number(!!b.urgent)-Number(!!a.urgent))){
     const time=[];
