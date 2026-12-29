@@ -8,6 +8,7 @@ import {loadAccountConfig} from './account-config.mjs';
 import {verifyNativeHistory} from './sender.mjs';
 import {CARD_CLICK_ACK_TEXT} from './domain.mjs';
 import {classifyIntent,validateFacts} from './responder.mjs';
+import {dayStart,dayMetrics,visualBody} from './handoff-view.mjs';
 import {reportSlots} from './shift-check.mjs';
 const hour=3600000;
 const clock=ms=>new Date(ms+8*hour).toISOString().slice(11,16);
@@ -54,7 +55,11 @@ export function readSlot(dir,name,window){
   const db=new DatabaseSync(path.join(dir,'reception-v2.sqlite3'),{readOnly:true});
   try{
     db.exec('BEGIN');
-    return {name,fresh,...readHourlyData(db,a,facts,window)};
+    const period=readHourlyData(db,a,facts,window);
+    const start=dayStart(window.end);
+    const today=readHourlyData(db,a,facts,{start,shiftStart:start,end:window.end,final:window.final});
+    const day={...today,...dayMetrics(db,a.accountId,window.end,window.final)};
+    return {name,fresh,...period,day};
   } finally {db.close();}
 }
 
@@ -209,6 +214,12 @@ export function formatSummary({start,end},slots,team={}){
 function call(args){
   return JSON.parse(execFileSync('dws',args,{encoding:'utf8',timeout:45000,stdio:['ignore','pipe','pipe']}));
 }
+export function validPreview(plan,withImage){
+  if(plan?.dry_run!==true || plan.executed!==false)return false;
+  if(withImage)return plan.preview_kind==='plan' && plan.tool==='send_personal_message' &&
+    plan.imageCount===1 && plan.uniquePathCount===1 && !plan.failedCount;
+  return plan.actionCount===1 && plan.failedCount===0;
+}
 function main(){
   process.umask(0o077);
   const file='.runtime/hourly-direct-recipient.json';
@@ -229,14 +240,15 @@ function main(){
   window.shiftStart=pin.report?.shiftStart??pin.first-hour;
   window.final=window.end===pin.last;
   const slots=collectSlots(window);
-  const body=formatSummary(window,slots,pin.report);
+  const image=path.join(folder,key+(dry?'.preview-':'.')+process.pid+'.png');
+  const body=pin.report?.visual===true?visualBody(window,slots,pin.report,image):formatSummary(window,slots,pin.report);
   const people=call(['contact','+search-user','--query',pin.name]);
   const info=call(['chat','+conversation-info','--open-dingtalk-id',pin.id]);
   if(!people.ok||!info.success||!verifyRecipient(pin,people.data.users,info.result.conversationInfo))throw Error('recipient_mismatch');
   const args=['chat','+messages-send','--as','user','--open-dingtalk-id',pin.id,'--markdown',body,'--idempotency-key',key,'--wait-delivery','--yes'];
   if(dry){
     const plan=call([...args,'--dry-run']);
-    if(plan.dry_run!==true||plan.executed!==false||plan.actionCount!==1||plan.failedCount!==0)throw Error('invalid_plan');
+    if(!validPreview(plan,body.startsWith('![')))throw Error('invalid_plan');
     console.log(body.replace(/cUserId=[a-f0-9]+/g,'cUserId=hidden'));
     return;
   }

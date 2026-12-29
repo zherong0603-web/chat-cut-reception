@@ -151,7 +151,7 @@ async function main() {
     return;
   }
   if (!process.env.XHS_PLAYWRIGHT_MODULE || !fs.existsSync(process.env.XHS_PLAYWRIGHT_MODULE)) throw new Error('playwright_module_required');
-  let release = null, resumedAtMs = null;
+  let release = null, resumedAtMs = null, recovered = null;
   const qrIndex = process.argv.indexOf('--qr');
   const qr = qrIndex >= 0;
   if (qr) {
@@ -257,6 +257,7 @@ async function main() {
       result = await reloginReception({account, service, login, signal: controller.signal, installOnLogin:Boolean(slot)});
     }
     publish(result.healthy ? (readOnly ? 'read_only_recovered' : 'recovered') : 'unverified',null,{readings:result.readings});
+    if (qr && result.healthy) recovered = result;
     if (result.healthy && readOnly) console.log('已重新登录，连续两次读取私信成功。自动回复保持暂停。');
     else if (result.healthy) console.log('重新登录成功，已确认接待程序连续读取消息。回复时段：'+REPLY_WINDOW_DESCRIPTION+'。');
     else if (!result.serviceResumed) console.log('登录已保存。原接待服务未启用，已保留原来的停止状态。');
@@ -267,6 +268,13 @@ async function main() {
     process.exitCode=2;
   } finally {
     release?.(); disposeCancellation(); releaseLogin();
+  }
+  // The reception service and login page must not depend on notification delivery.
+  if(recovered){
+    try{
+      const {confirmLogin}=await import('./recovery-notice.mjs');
+      console.log('recovery_notice',confirmLogin(account,recovered));
+    }catch{console.error('recovery_notice_unverified');}
   }
 }
 
