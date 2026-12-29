@@ -21,13 +21,12 @@ def render(data):
     total, period = data['today'], data['period']
     rows = data['rows']
     partial = data['available'] != len(rows)
-    notes = [s+' 记录可能不全' for s in data['gaps']]
-    notes.extend(s+' 当前读信待核实' for s in data['stale'])
-    notes += ['按账号分别去重。已加企微按首次核实时间统计。']
+    notes = [data['warning']] if data.get('warning') else []
+    notes += ['只统计今天进线的人。已加企微计入留资，同一账号每人只算一次。']
     width, margin = 1200, 54
     row_top = 291
     after = row_top + 101 * len(rows)
-    image = Image.new('RGB', (width, after+356+46*len(notes)), 'white')
+    image = Image.new('RGB', (width, after+209+46*len(notes)), 'white')
     draw = ImageDraw.Draw(image)
 
     def text(x, y, label, size=36, bold=False, color=INK, limit=1092, align='left'):
@@ -51,17 +50,13 @@ def render(data):
     stamp = data['date'][5:7]+' 月 '+data['date'][8:]+' 日  00:00 至 '+data['until']+'  北京时间'
     text(margin, 62, '小红书私信  /  今日累计', 35, True, BLUE)
     text(width-margin, 62, stamp, 31, False, DIM, 665, 'right')
-    if total['opened']:
-        headline = f"{total['opened']} 人开口，{total['confirmed']} 人已确认回复"
-        headline += f"，{total['check']} 人待核对" if total['check'] else ''
-    else:
-        headline = f"今天已记录 {total['visitors']} 人进线，暂未记录开口"
+    headline = f"进线 {total['visitors']} 人，其中 {total['cohortOpen']} 人开口，{total['cohortLead']} 人留资"
     if partial:
         headline = f"已核对 {data['available']} 个账号，其他账号数据待查"
     text(margin, 147, headline, 55, True)
     line(209)
     text(margin, 251, '账号（人）', 33, False, DIM)
-    cols = [('visitors', '进线'), ('opened', '开口'), ('added', '已加企微'), ('check', '待核对')]
+    cols = [('visitors', '进线'), ('cohortOpen', '开口'), ('cohortLead', '留资'), ('cohortAdded', '已加企微')]
     xcoords = [512, 690, 868, 1054]
     for x, (_, label) in zip(xcoords, cols):
         text(x, 251, label, 34, False, DIM, 170, 'center')
@@ -84,17 +79,9 @@ def render(data):
     text(margin, after+45, '已核对合计' if partial else '三号合计', 40, True, BLUE)
     for x, (key, _) in zip(xcoords, cols):
         text(x, after+45, total[key], 46, True, BLUE, 165, 'center')
-    text(margin, after+151, f"今天进线的 {total['visitors']} 人中，{total['cohortOpen']} 人开口，{total['cohortLead']} 人留资，{total['cohortAdded']} 人已加企微", 36, True)
-    note = f"今天共核实 {total['leads']} 人留资，其中 {total['leads']-total['cohortLead']} 人未计入今日进线。"
-    if total['leads'] == total['cohortLead']:
-        note = f"待核对指客户最后一句还没有回复凭据。"
-    text(margin, after+211, note, 31, False, DIM)
-    line(after+258)
-    text(margin, after+308, data['from']+' 至 '+data['until'], 36, True, BLUE, 335)
-    text(width-margin, after+308, f"进线 {period['visitors']} 人    开口 {period['opened']} 人    已加企微 {period['added']} 人",
-         36, True, INK, 742, 'right')
+    text(margin, after+151, data['from']+' 至 '+data['until']+f"   进线 {period['visitors']} 人", 36, True)
     for i, note in enumerate(notes):
-        text(margin, after+369+i*46, note, 29, False, DIM)
+        text(margin, after+215+i*46, note, 29, False, DIM)
     return image
 
 
