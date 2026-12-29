@@ -405,3 +405,41 @@ test('supervised login loss retains one owner, backs off and resumes only after 
     assert.ok(readHealth(dir).last_successful_sidebar_read_at);
   }finally{await daemon.stop();fs.rmSync(dir,{recursive:true,force:true});}
 });
+
+test('only cold boot after this account timed out can finish after 60s without a second browser',async t=>{
+  t.mock.timers.enable({apis:['setTimeout','setInterval']});
+  for(const [account,error,deadline] of [['a','browser_open_timeout',150000],['a','sidebar_read_timeout',150000],
+      ['b','browser_open_timeout',60000],['a','auth_required',60000]]){
+    const dir=root(), delayed=Promise.withResolvers();
+    let opens=0,sweeps=0;
+    const previous={account_id:account,error,running:false,last_successful_sidebar_read_at:null};
+    fs.writeFileSync(path.join(dir,'reception-v2-health.json'),JSON.stringify(previous));
+    const daemon=createRuntime({runtimeDir:dir,accountId:'a',armed:true,initialRelease:()=>{},deps:{
+      launchBrowser:async()=>{opens++;return delayed.promise;},closeBrowser:async()=>{},onSupervisedRecovery:()=>{},
+      orchestrator:{sweepVisibleOverdue:async()=>{sweeps++;return {successfulRead:true}}}
+    }});
+    try{
+      const boot=daemon.start().catch(e=>e.message);
+      await new Promise(resolve=>setImmediate(resolve));
+      t.mock.timers.tick(deadline-1);
+      await new Promise(resolve=>setImmediate(resolve));
+      assert.deepEqual(readHealth(dir),previous);
+      assert.equal(sweeps,0);
+      if(account==='a'&&error==='browser_open_timeout'){
+        delayed.resolve({});
+        assert.equal((await boot).running,true);
+        assert.equal(sweeps,1);
+      }else{
+        t.mock.timers.tick(1);
+        assert.equal(await boot,'browser_open_timeout');
+        delayed.resolve({});
+        await new Promise(resolve=>setImmediate(resolve));
+        assert.equal(sweeps,0);
+      }
+      assert.equal(opens,1);
+    }finally{
+      delayed.resolve({});await daemon.stop();
+      fs.rmSync(dir,{recursive:true,force:true});
+    }
+  }
+});

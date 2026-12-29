@@ -110,15 +110,20 @@ export function createRuntime({runtimeDir,accountId,armed=false,pilotOne=false,d
   function connectionStep(run, ms, reason) {
     return managed() ? guardInboxStep(run, ms, reason) : run();
   }
-  async function ensureBrowser() {
-    if (!browser) browser = await connectionStep(() => deps.launchBrowser(), 60_000, 'browser_open_timeout');
+  async function ensureBrowser(budgetMs=60_000) {
+    if (!browser) browser = await connectionStep(() => deps.launchBrowser(), budgetMs, 'browser_open_timeout');
     return browser;
   }
   // Keep the same account lock and notifier while the persistent profile reconnects.
   async function connectAtStartup() {
+    // A slow cold start must not keep throwing away a partially loaded inbox.
+    // Only extend the first connection. No polling or send deadlines change.
+    const previous=readHealth(runtimeDir);
+    const recovering=managed() && previous?.account_id===accountId && previous.running===false &&
+      ['browser_open_timeout','sidebar_read_timeout'].includes(previous.error);
     let delay = 5000;
     while (release) {
-      try { return await ensureBrowser(); }
+      try { return await ensureBrowser(recovering && delay===5000 ? 150_000 : 60_000); }
       catch (error) {
         if (!managed() || error.message !== 'auth_required') throw error;
         writeHealth({error:'auth_required'});
