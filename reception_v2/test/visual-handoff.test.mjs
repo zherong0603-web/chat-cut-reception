@@ -40,7 +40,7 @@ test('sum per account, no identities in an image, partial results flag gaps, nev
 test('compact tasks omit refusals, URLs and reminder boilerplate',()=>{
  const a=slot('甲');
  a.tasks=[{uid:'a'.repeat(24),action:'非本仓退货不接。请核对原回复，不要重发。',pending:true,excluded:true,time:'11:29',late:'13:17'},
- {uid:'b'.repeat(24),follow:true,time:'13:32',addedTime:'13:33',topic:'询价'}];
+ {uid:'b'.repeat(24),follow:true,nickname:'访客',time:'13:32',addedTime:'13:33',topic:'询价'}];
  const msg=compactActions(window,[a],team);
  assert.match(msg,/当班同事/);assert.doesNotMatch(msg,/非本仓|其他仓|勿重发|不要重发/);assert.match(msg,/首次确认已加企微 13:33/);
  assert.doesNotMatch(msg,/cUserId=|https?/);assert.doesNotMatch(msg,/已处理的客户|本小时暂无|常规同事/);
@@ -194,4 +194,24 @@ test('a data gap is one plain-language warning, never three extra assignments fo
  assert.equal(data.warning,'部分时段记录可能不全，实际人数可能更多。');
  assert.equal(data.stale.length,3);
  assert.equal(chartData(window,[slot()],[]).warning,'');
+});
+test('same-minute contact flags without a name or customer message never become duplicate staff assignments',()=>{
+ const row=slot('仓库');
+ row.tasks=['a','b'].map(letter=>({uid:letter.repeat(24),follow:true,addedTime:'13:35'}));
+ assert.equal(compactActions(window,[row],team),'');
+ row.tasks[0].nickname='★ ★';
+ assert.equal(compactActions(window,[row],team),'');
+ row.tasks[0].nickname='甲访客';
+ const body=compactActions(window,[row],team);
+ assert.match(body,/甲访客/);
+ assert.match(body,/首次确认已加企微 13:35/);
+ assert.doesNotMatch(body,/条咨询|客户最后发言|按时间查找/);
+ assert.equal(body.split('13:35').length,2);
+});
+test('missing nicknames use the precise customer message time, never the discovery time',()=>{
+ const row=slot('仓库');
+ row.tasks=[{uid:'c'.repeat(24),action:'查看',messageAt:start+hour+41000,time:'02:40',late:'03:50'}];
+ const body=compactActions(window,[row],team);
+ assert.match(body,/客户最后发言 01:00:41/);
+ assert.doesNotMatch(body,/02:40|03:50|cUserId/);
 });

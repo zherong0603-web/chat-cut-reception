@@ -2,7 +2,7 @@ import fs from 'node:fs';
 import {DatabaseSync} from 'node:sqlite';
 import {execFileSync} from 'node:child_process';
 import {loadAccountConfig} from './account-config.mjs';
-import {displayNickname} from './handoff-view.mjs';
+import {displayNickname,canLocate} from './handoff-view.mjs';
 import {followUpList,previousShanghaiDate,shanghaiDayRange} from './daily-report.mjs';
 
 process.umask(0o077);
@@ -25,7 +25,9 @@ for(const dir of ['.runtime','.runtime-yqn','.runtime-yunquna']){
       const known=contacts.all(a.accountId,uid,end);
       const state=known.some(c=>c.kind==='wecom_added'&&c.source==='profile')?'已加企微':
         known.some(c=>c.kind==='wechat')?'客户留微信，核对后添加':item.has_contact?'已留资，待联系':'待核实联系方式';
-      const nick=displayNickname(lookup.get(a.accountId,uid)?.nickname);
+      const nickname=lookup.get(a.accountId,uid)?.nickname;
+      if(!canLocate(nickname,item.last_opening_confirmed!=null))continue;
+      const nick=displayNickname(nickname);
       const label=item.last_opening_confirmed==null?'记录到留资':'客户最后发言';
       const reason={support_waiting:'优先安抚，客户催回复',unanswered:'先核实是否已回复',qualified:'有明确需求',contact_only:'待了解需求'}[item.category];
       rows.push({rank:['support_waiting','unanswered','qualified','contact_only'].indexOf(item.category),

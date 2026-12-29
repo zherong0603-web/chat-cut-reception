@@ -88,11 +88,11 @@ export function readHourlyData(db,a,facts,{start,end,shiftStart=start-24*hour,fi
   const attempts=db.prepare(`SELECT * FROM outbox WHERE account_id=? AND conversation_id=?
     AND kind='text' AND turn_id=? AND (state IN ('sending','uncertain','prepared') OR submitted_at_ms IS NULL OR submitted_at_ms>=?) AND content<>?`);
   const conversation=db.prepare('SELECT nickname,state FROM conversations WHERE account_id=? AND conversation_id=?');
-  const recent=db.prepare(`SELECT i.text FROM events e
+  const recent=db.prepare(`SELECT i.text,e.platform_time_ms atMs FROM events e
     JOIN turn_inbound_events i ON i.event_id=e.event_id
     JOIN turns t ON t.turn_id=i.turn_id AND t.account_id=e.account_id AND t.conversation_id=e.conversation_id
     WHERE e.account_id=? AND e.conversation_id=? AND e.type='CUSTOMER_MESSAGE'
-      AND e.platform_time_ms>=? AND e.platform_time_ms<=? AND e.event_id<>?
+      AND e.platform_time_ms>=? AND e.platform_time_ms<=? AND e.event_id<>? AND COALESCE(e.detected_at_ms,0)<?
     ORDER BY e.platform_time_ms DESC,e.event_id DESC LIMIT 8`);
   const reported=db.prepare(`SELECT 1 FROM events e JOIN turn_inbound_events i ON i.event_id=e.event_id
     WHERE e.account_id=? AND e.conversation_id=? AND e.type='CUSTOMER_MESSAGE'
@@ -111,9 +111,12 @@ export function readHourlyData(db,a,facts,{start,end,shiftStart=start-24*hour,fi
     const old=added.has(uid)&&!visitors.has(uid)&&!!earlier.get(a.accountId,uid,start);
     if(old)oldAdded++;
     const meta=conversation.get(a.accountId,uid);
-    const prior=recent.all(a.accountId,uid,shiftStart,e?.atMs??end-1,e?.eventId??'').map(r=>r.text).filter(Boolean);
+    const observedBefore=final?Number.MAX_SAFE_INTEGER:end;
+    const inShift=recent.all(a.accountId,uid,shiftStart,e?.atMs??end-1,e?.eventId??'',observedBefore);
+    const prior=inShift.map(r=>r.text).filter(Boolean);
+    const messageAt=e?.atMs??inShift.find(row=>row.text)?.atMs;
     // Only consult a past conversation when this shift has no question from the customer.
-    if(!e&&!prior.length)prior.push(...recent.all(a.accountId,uid,0,shiftStart-1,'').map(r=>r.text).filter(Boolean));
+    if(!e&&!prior.length)prior.push(...recent.all(a.accountId,uid,0,shiftStart-1,'',observedBefore).map(r=>r.text).filter(Boolean));
     const text=e?.text||prior.shift()||'';
     const history=prior.toReversed().map(text=>({text,isCustomerText:true}));
     const nickname=meta?.nickname;
@@ -155,7 +158,7 @@ export function readHourlyData(db,a,facts,{start,end,shiftStart=start-24*hour,fi
     const topic=peer?'同行合作':otherReturn?'其他仓退货':returnCheck?'退货咨询':
       /代发/.test(context)?'代发咨询':/报价|价格|费用|多少钱/.test(context)?'询价':'';
     tasks.push({uid,time:clock(e?.atMs??added.get(uid)),action,follow,topic,old,pending:rows.length>0,
-      nickname,messageAt:e?.atMs,excluded:Boolean(excluded||peer),returnCheck,
+      nickname,messageAt,excluded:Boolean(excluded||peer),returnCheck,
       urgent:kind==='support_waiting'&&!!action,addedTime:follow?clock(added.get(uid)):null,
       late:e&&e.atMs<start?clock(e.seen):null});
   }
