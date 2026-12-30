@@ -127,3 +127,11 @@ test('the offline plan refuses individual shopping parcels and stock sourcing wi
     assert.match(result.text,/抱歉/);
   }
 });
+test('an account with no applicable settings retains its original response',()=>{
+  const customerText='我自己买东西寄到仓库';
+  assert.deepEqual(use(plan,a,{customerText},ms('19:00')),use(null,a,{customerText},ms('19:00')));
+});
+test('no guarantees, identity collection or alternative contact labels',()=>{
+  for(const answer of ['请问您的地址和姓名？','保证明天送达，只收一元。','某人的联络方式 abcde','请提供您的地址','请留下您的姓名','发送给我的客户编号。'])
+    assert.throws(()=>publishable({...plan,entries:[{...faq,answer}]}),answer);
+});

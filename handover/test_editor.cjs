@@ -54,11 +54,18 @@ async function run(){
   assert.ok(a.id('entryError').textContent);
   a.set('answer','请提供手机号。');a.id('addEntry').click();
   assert.match(a.id('entryError').textContent,/联系方式|电话/);
+  a.set('until','2098-01-31');
   a.set('answer','可以先说一下商品类型。');a.id('addEntry').click();
+  a.set('find','美国仓');
+  a.click('entries','改回待确认');a.click('entries','修改');a.set('kind','ready');
+  assert.equal(a.id('until').value,'2098-01-31');
+  a.id('addEntry').click();
   a.click('entries','拿这句试试');
   assert.match(a.id('demoResult').textContent,/可以先说一下商品类型。/);
   assert.doesNotMatch(a.id('demoResult').textContent,/先问仓库负责人/);
   a.set('added','yes');assert.match(a.id('demoResult').textContent,/不发名片/);
+  a.set('dDate','2098-02-01');
+  assert.doesNotMatch(a.id('demoResult').textContent,/可以先说一下商品类型。/);
   a.set('dText','仅作临时试问');
   const file=await a.save();a.close();
   const b=await open(file);

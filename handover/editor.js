@@ -91,13 +91,14 @@ function currentShift(){
 function currentEntry(){
   const kind=el('kind').value;
   return {account:el('eAccount').value,kind,question:el('question').value.trim(),
-    note:el('note').value.trim(),answer:kind==='ready'?el('answer').value.trim():'', until:kind==='ready'?el('until').value:''};
+    note:el('note').value.trim(),answer:el('answer').value.trim(),until:el('until').value};
 }
 function shiftHint(){
   const s=currentShift();
   el('days').hidden=!Array.isArray(s.when);
   el('sDate').hidden=!el('days').hidden;
-  const message=s.end==='18:00'?'18:00 接着上夜班。':s.end+' 你接手。';
+  let message=s.end==='18:00'?'18:00 接着上夜班。':s.end+' 你接手。';
+  if(s.start==='09:00')message+=' 早上 9 点前的消息请再核对一遍，避免交班漏回。';
   el('handoff').textContent=!s.enabled?'这段时间已暂停。改完后，点“恢复”才重新排班。':validTime(s.start)&&validTime(s.end)&&s.start<s.end?
     '安排生效后，'+s.start+' 助手开始回新私信，'+message:'只能选白天 09:00 到 18:00，结束要比开始晚。';
 }
@@ -199,7 +200,7 @@ function editControls(key,i,section){
   if(isShift)controls.append(action(row.enabled?'暂停':'恢复',()=>update({enabled:!row.enabled})));
   if(row.kind==='ready'){
     controls.append(action('拿这句试试',()=>{selectExample(row);go('demo');}));
-    controls.append(action('改回待确认',()=>update({kind:'draft',until:''})));
+    controls.append(action('改回待确认',()=>update({kind:'draft'})));
   }
   controls.append(action('删除',()=>{
     controls.replaceChildren(node('span','确定删掉这一条？'),action('确定删除',()=>update(null)),action('取消',draw));
@@ -303,7 +304,7 @@ function saveBook(){
   try{
     validatePlan(plan);
     const start=initial.indexOf(el('settings').outerHTML);
-    if(start<0||!initial.includes('id="source"')||!initial.includes('byId(\'export\')'))throw Error();
+    if(start<0||!initial.includes('id="source"')||!initial.includes('backup-check-start'))throw Error();
     const json=JSON.stringify(plan).replaceAll('<','\\u003c');
     const raw=el('settings').outerHTML,cut=raw.indexOf('>')+1;
     const output='<!doctype html>\n'+initial.slice(0,start+cut)+json+initial.slice(start+cut+el('settings').textContent.length);

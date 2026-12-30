@@ -11,7 +11,7 @@
 <main>
 <header>
 <div class="brand"><svg aria-hidden="true" width="26" height="26" viewBox="0 0 26 26" fill="none" stroke="#006857" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M4 3h18a1 1 0 0 1 1 1v14a1 1 0 0 1-1 1H11l-6 4v-4H4a1 1 0 0 1-1-1V4a1 1 0 0 1 1-1Z"/><path d="M8 9h10M8 13h6"/></svg>小红书私信接待本</div>
-<span class="mode">只在这台电脑上练习，不会发给客户</span>
+<span class="mode">这里只做安排和练习，不会发给客户</span>
 </header>
 <nav aria-label="接待本" hidden>
 <button data-page="home" aria-current="page">先看这里</button>
@@ -56,7 +56,7 @@
 </section>
 <section id="time" hidden>
 <h1 tabindex="-1">白天，哪段时间请助手来帮忙？</h1>
-<p class="intro">夜班照旧，每晚 18:00 到次日 09:00。你只要填白天忙的那一段。一天忙两次，就分两次添加。</p>
+<p class="intro">夜班照旧，每晚 18:00 到次日 09:00。你只要填白天忙的那一段。一天忙两次，就分两次添加。接班时，请看一眼开始前有没有未回的消息。</p>
 <div class="columns">
 <form id="shiftForm" novalidate>
 <h2 id="shiftTitle">加一段代班时间</h2>
@@ -175,6 +175,7 @@
 <script type="application/json" id="settings">{"version":1,"shifts":[],"entries":[]}</script>
 <script type="application/octet-stream" id="source">%%DATA%%</script>
 <script>
+// backup-check-start
 (async function(){
   const byId=id=>document.getElementById(id);
   const report=(state,status,title,lead)=>{

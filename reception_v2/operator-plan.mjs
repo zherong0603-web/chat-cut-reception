@@ -33,7 +33,7 @@ function checkText(value,min,max,title){
 const keyOf=v=>v.normalize('NFKC').toLowerCase().trim().replace(/[?！!。]+$/u,'').trim();
 function checkAnswer(answer) {
   const clean=answer.normalize('NFKC').replace(/[\s\p{P}\p{S}]/gu,'');
-  if(/(?:转账|付款|支付|定金|订金|收款|打款|汇款|转给|保证金|验证码|护照|证件|口令|密码|帐号|账号|住址|薇信|威信|微讯|货盘|快递|转运|自发货|换标|其他仓退货|同行合作|渠道合作|代购|日本仓)/u.test(clean))
+  if(/(?:请问|您|你|留|发|给|填写|提供|要).{0,10}(?:地址|详细位置)|(?:联络方式|姓名|名字|收件人|联系地址|客户编号|保证|一定送达|包到|承诺|必达|保价|转账|付款|支付|定金|订金|收款|打款|汇款|转给|保证金|验证码|护照|证件|口令|密码|帐号|账号|住址|薇信|威信|微讯|货盘|快递|转运|自发货|换标|其他仓退货|同行合作|渠道合作|代购|日本仓)/u.test(clean))
     reason('这条可能涉及付款、隐私或不承接的业务。请先选“还要确认答案”，交给同事看。');
   if(/(?:微信|名片|企微|电话|手机(?!配件|壳|支架|膜|零件)|号码|座机|联系方式|联系的方式|联系方法|联系信息|个微|微号|私信我|加我|扫码|加好友|wechat|vx|wx|qq|(?:留|填|发|加|给|我的).{0,6}(?:微|v)|[a-z][a-z\d]{5,}\d)/iu.test(clean)||
      /(?:[a-z\d-]+\.)+[a-z]{2,}/iu.test(answer.normalize('NFKC')))
@@ -124,6 +124,9 @@ export function answerFor(compose,input,plan,account,now=Date.now()){
   const base=compose(input);
   if(!plan||!accounts.includes(account)||input.facts?.account_name!==account)return base;
   const state=replyWindowState(now);
+  const assigned=plan.entries.some(e=>e.kind==='ready'&&matches(e,account)&&(!e.until||state.localDate<=e.until))||
+    plan.shifts.some(s=>s.enabled&&matches(s,account)&&covers(s.when,state.localDate)&&s.start<=state.localTime.slice(0,5)&&state.localTime.slice(0,5)<s.end);
+  if(!assigned)return base;
   const phrase=String(input.customerText||'').replace(/\s/g,'');
   if(base.text&&!base.needsHuman&&['price','service','capability','other'].includes(base.intent?.kind)){
     if(/(?:找|要|求)(?:个|一下|一份|一批|一些|个靠谱的)?货盘/.test(phrase))
