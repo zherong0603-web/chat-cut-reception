@@ -8,6 +8,7 @@ import struct
 import subprocess
 import sys
 import tempfile
+import time
 import zipfile
 
 HERE = Path(__file__).resolve().parent
@@ -94,7 +95,19 @@ def compile_app(cache, work, verify):
         if os.name != 'nt':
             raise OSError('Use a disposable Windows test runner.')
         compile_cs('exe','Smoke',WEBVIEW+['Book.exe','Install.exe'],[])
-        subprocess.run([str(work/'Smoke.exe')], cwd=work, check=True,timeout=95)
+        try:
+            subprocess.run([str(work/'Smoke.exe')], cwd=work, check=True, timeout=95)
+        finally:
+            # The isolated WebView may finish flushing its profile after the form closes.
+            profile = work/'隔离 安装'/'接待本'/'View'
+            deadline = time.monotonic() + 25
+            while profile.exists():
+                try:
+                    shutil.rmtree(profile)
+                except OSError as err:
+                    if time.monotonic() >= deadline or err.winerror not in (2, 3, 5, 32, 145):
+                        raise
+                    time.sleep(.25)
     result = (work/'Install.exe').read_bytes()
     if not result.startswith(b'MZ') or result.count((work/'book.html').read_bytes()) != 1:
         raise RuntimeError('Unexpected installer contents')
