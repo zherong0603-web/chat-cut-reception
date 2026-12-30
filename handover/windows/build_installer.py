@@ -23,7 +23,7 @@ REFS = ('microsoft.netframework.referenceassemblies.net48', '1.0.3',
 WEB = ('microsoft.web.webview2', '1.0.3405.78',
        'd035807b2aaba871e8c014759626f566e96934e6ce6f0587056ee81d5228c373')
 FRAMEWORK = ['mscorlib', 'System', 'System.Core', 'System.Drawing',
-             'System.Windows.Forms', 'Microsoft.CSharp']
+             'System.Windows.Forms']
 WEBVIEW = ['Microsoft.Web.WebView2.Core.dll', 'Microsoft.Web.WebView2.WinForms.dll']
 
 

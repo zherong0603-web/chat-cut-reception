@@ -22,6 +22,8 @@ static class Smoke {
         await app.OpenBook();
         const string ready = "document.body?.dataset.state==='ok' && document.querySelector('.workspace')?.hidden===false";
         await Until(app,ready,"offline UI startup");
+        await Until(app, "document.querySelector('nav')?.getBoundingClientRect().width>0 && document.getElementById('addShift')?.getBoundingClientRect().bottom<=window.innerHeight && document.documentElement.scrollWidth<=window.innerWidth", "schedule visible without scrolling");
+        Console.WriteLine("First screen fits the Windows app window.");
         await app.Web.ExecuteScriptAsync("document.getElementById('weekly').click();document.getElementById('allDay').click();document.getElementById('addShift').click();");
         await Until(app, "document.getElementById('notice')?.textContent.includes('已存到')","save shift");
         var check = new Draft(root);
@@ -66,8 +68,7 @@ static class Smoke {
             Require(first != repaired && File.Exists(repaired), "repair");
             var shortcuts = Directory.GetFiles(desk, "*.lnk");
             Require(shortcuts.Length == 1, "single shortcut");
-            dynamic shell = Activator.CreateInstance(Type.GetTypeFromProgID("WScript.Shell"));
-            string actual = shell.CreateShortcut(shortcuts[0]).TargetPath;
+            string actual = Installer.Target(shortcuts[0]);
             Require(String.Equals(actual, repaired, StringComparison.OrdinalIgnoreCase), "shortcut points to repaired app");
             Console.WriteLine("Installation, shortcut, reinstall, repair and preserved draft passed.");
             using (var app = new BookWindow(root) { Opacity = 0, ShowInTaskbar = false }) {

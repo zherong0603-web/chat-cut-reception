@@ -4,6 +4,9 @@ using System.Diagnostics;
 using System.Reflection;
 using System.Security.Cryptography;
 using System.Windows.Forms;
+using System.Runtime.InteropServices;
+using System.Runtime.InteropServices.ComTypes;
+using System.Text;
 
 [assembly: AssemblyTitle("小红书私信助手安装")]
 [assembly: AssemblyProduct("小红书私信助手")]
@@ -15,6 +18,52 @@ public static class Installer {
         "Book.exe", "Microsoft.Web.WebView2.Core.dll", "Microsoft.Web.WebView2.WinForms.dll",
         "WebView2Loader.dll", "LICENSE.txt", "NOTICE.txt"
     };
+
+    // IShellLinkW preserves Chinese names on machines with a non-Chinese system locale.
+    [ComImport, Guid("00021401-0000-0000-C000-000000000046")]
+    class ShellLink {}
+    [ComImport, InterfaceType(ComInterfaceType.InterfaceIsIUnknown), Guid("000214F9-0000-0000-C000-000000000046")]
+    interface ILink {
+        void GetPath([Out, MarshalAs(UnmanagedType.LPWStr)] StringBuilder path, int size, IntPtr data, uint flags);
+        void GetIDList(out IntPtr id);
+        void SetIDList(IntPtr id);
+        void GetDescription(IntPtr name, int size);
+        void SetDescription([MarshalAs(UnmanagedType.LPWStr)] string name);
+        void GetWorkingDirectory(IntPtr dir, int size);
+        void SetWorkingDirectory([MarshalAs(UnmanagedType.LPWStr)] string dir);
+        void GetArguments(IntPtr args, int size);
+        void SetArguments([MarshalAs(UnmanagedType.LPWStr)] string args);
+        void GetHotkey(out ushort key);
+        void SetHotkey(ushort key);
+        void GetShowCmd(out int command);
+        void SetShowCmd(int command);
+        void GetIconLocation(IntPtr icon, int size, out int index);
+        void SetIconLocation([MarshalAs(UnmanagedType.LPWStr)] string icon, int index);
+        void SetRelativePath([MarshalAs(UnmanagedType.LPWStr)] string path, uint reserved);
+        void Resolve(IntPtr handle, uint flags);
+        void SetPath([MarshalAs(UnmanagedType.LPWStr)] string path);
+    }
+
+    public static string Target(string shortcut) {
+        var item = (ILink)new ShellLink();
+        try {
+            ((IPersistFile)item).Load(shortcut, 0);
+            var path = new StringBuilder(32768);
+            item.GetPath(path, path.Capacity, IntPtr.Zero, 4);
+            return Path.GetFullPath(path.ToString());
+        } finally { Marshal.ReleaseComObject(item); }
+    }
+
+    static void CreateLink(string shortcut, string exe) {
+        var item = (ILink)new ShellLink();
+        try {
+            item.SetPath(exe);
+            item.SetWorkingDirectory(Path.GetDirectoryName(exe));
+            item.SetDescription("排班、补回答和记需求");
+            item.SetIconLocation(exe, 0);
+            ((IPersistFile)item).Save(shortcut, true);
+        } finally { Marshal.ReleaseComObject(item); }
+    }
 
     static byte[] Embedded(string name) {
         using (var file = typeof(Installer).Assembly.GetManifestResourceStream(name))
@@ -43,6 +92,7 @@ public static class Installer {
     public static string Install(string root, string desktop) {
         if (String.IsNullOrEmpty(desktop) || !Directory.Exists(desktop))
             throw new DirectoryNotFoundException();
+        root = Path.GetFullPath(root);
         string version = Hash(File.ReadAllBytes(typeof(Installer).Assembly.Location)).Substring(0, 16);
         string target = Path.Combine(root, "app-" + version);
         Directory.CreateDirectory(root);
@@ -69,9 +119,8 @@ public static class Installer {
                 throw new InvalidOperationException("请让公司 IT 检查 Microsoft Edge WebView2，再双击安装。原快捷方式没有改动。");
         }
         string link = Path.Combine(desktop, Product + ".lnk");
-        dynamic shell = Activator.CreateInstance(Type.GetTypeFromProgID("WScript.Shell"));
         if (File.Exists(link)) {
-            string old = shell.CreateShortcut(link).TargetPath;
+            string old = Target(link);
             if (!old.StartsWith(root + Path.DirectorySeparatorChar + "app-", StringComparison.OrdinalIgnoreCase)
                 || !String.Equals(Path.GetFileName(old), "Book.exe", StringComparison.OrdinalIgnoreCase))
                 throw new InvalidOperationException("桌面上已有同名图标。请先给旧图标改个名字，再双击安装包。");
@@ -79,12 +128,9 @@ public static class Installer {
         // Always create a fresh link so no arguments from a previous shortcut survive.
         string temp = Path.Combine(desktop, Guid.NewGuid().ToString("N") + ".lnk");
         try {
-            dynamic shortcut = shell.CreateShortcut(temp);
-            shortcut.TargetPath = exe;
-            shortcut.WorkingDirectory = target;
-            shortcut.Description = "排班、补回答和记需求";
-            shortcut.IconLocation = exe + ",0";
-            shortcut.Save();
+            CreateLink(temp, exe);
+            if (!String.Equals(Target(temp), exe, StringComparison.OrdinalIgnoreCase))
+                throw new InvalidDataException();
             if (File.Exists(link)) File.Replace(temp, link, null);
             else File.Move(temp, link);
         } finally { if (File.Exists(temp)) File.Delete(temp); }
