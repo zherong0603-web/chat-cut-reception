@@ -82,9 +82,9 @@ def web_rules(files):
     if responder.count(call) != 1:
         raise ValueError('请复核示例话术选择方法')
     responder = responder.replace(call, str(hashlib.sha256(b'offline').digest()[0]))
-    rules = '\n'.join([domain, source('reply-schedule'), responder, source('operator-plan'),
+    rules = '\n'.join([domain, source('reply-schedule'), responder, source('operator-plan').replace('const accounts = Object.freeze(', 'const accounts = Array.from('),
         'const facts='+files['reception_v2/config/business-facts.json'].decode()+';',
-        (HERE/'editor.js').read_text(encoding='utf8')])
+        (HERE/'editor.js').read_text(encoding='utf8'),(HERE/'desk.js').read_text(encoding='utf8')])
     if re.search(r'</script|^import |^export ', rules, re.I | re.M):
         raise ValueError('接待本脚本格式不正确')
     return rules

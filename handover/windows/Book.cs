@@ -12,7 +12,7 @@ using Microsoft.Web.WebView2.WinForms;
 
 [assembly: AssemblyTitle("小红书私信助手")]
 [assembly: AssemblyProduct("小红书私信助手")]
-[assembly: AssemblyVersion("1.0.0.0")]
+[assembly: AssemblyVersion("2.0.0.0")]
 
 public sealed class Draft {
     const string Empty = "{\"version\":1,\"shifts\":[],\"entries\":[]}";
@@ -79,9 +79,11 @@ public sealed class BookWindow : Form {
     readonly string directory;
     readonly Draft draft;
     bool closing, asking;
+    readonly Host host;
+    FileStream guard;
     public CoreWebView2 Web { get { return view.CoreWebView2; } }
 
-    public BookWindow(string home) {
+    public BookWindow(string home,string appRoot=null) {
         directory = home;
         draft = new Draft(home);
         Text = "小红书私信助手";
@@ -93,7 +95,15 @@ public sealed class BookWindow : Form {
         AutoScaleDimensions = new SizeF(96f, 96f);
         BackColor = Color.White;
         Controls.Add(view);
+        host = new Host(this,home,appRoot??AppDomain.CurrentDomain.BaseDirectory,
+            text=>{if(Web!=null&&Web.Source==Url)Web.PostWebMessageAsString("desk:"+text);});
+        guard=new FileStream(Path.Combine(home,"reception.lock"),FileMode.OpenOrCreate,FileAccess.ReadWrite,FileShare.None);
         FormClosing += CheckClose;
+    }
+
+    protected override void Dispose(bool disposing) {
+        if(disposing){host?.Dispose();guard?.Dispose();}
+        base.Dispose(disposing);
     }
 
     public async Task OpenBook() {
@@ -130,9 +140,21 @@ public sealed class BookWindow : Form {
         if (e.Source != Url || Web.Source != Url) return;
         string request;
         try { request = e.TryGetWebMessageAsString(); } catch { return; }
+        if (request == "permit") {
+            BeginInvoke(new Action(host.Import));
+            return;
+        }
+        if (request.StartsWith("desk:",StringComparison.Ordinal)) {
+            string line=request.Substring(5);
+            if(line.Length<=500000&&line.IndexOfAny(new[]{'\n','\r'})<0&&
+               System.Text.RegularExpressions.Regex.IsMatch(line,"^\\{\"op\":\"(add|list|apply|resume|pause|scan|cancel)\"[,}]"))
+                host.Command(line);
+            return;
+        }
         if (request == "open" || request == "previous") {
             try { Web.PostWebMessageAsString(request + ":" + draft.Read(request == "previous")); }
             catch { Web.PostWebMessageAsString(request + ":null"); }
+            if(request=="open")host.Start();
             return;
         }
         if (request.StartsWith("export:book:", StringComparison.Ordinal) || request == "export:source") {
@@ -172,6 +194,7 @@ public sealed class BookWindow : Form {
     async void CheckClose(object sender, FormClosingEventArgs e) {
         if (closing || Web == null || e.CloseReason != CloseReason.UserClosing) return;
         e.Cancel = true;
+        if(host.Active&&!host.Quitting){Hide();return;}
         if (asking) return;
         asking = true;
         bool saved = false;
@@ -195,15 +218,20 @@ public sealed class BookWindow : Form {
         Application.EnableVisualStyles();
         Application.SetCompatibleTextRenderingDefault(false);
         bool first;
+        using(var open = new EventWaitHandle(false,EventResetMode.AutoReset,@"Local\YqnReception_Open"))
         using (var guard = new Mutex(true, @"Local\YqnReceptionBook_v1", out first)) {
             if (!first) {
-                MessageBox.Show("私信助手已打开，请在任务栏找到它。", "小红书私信助手");
+                open.Set();
                 return 0;
             }
             try {
                 string home = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "YqnReceptionBook");
                 using (var window = new BookWindow(home)) {
+                    var listener=ThreadPool.RegisterWaitForSingleObject(open,(s,b)=>{
+                        try{window.BeginInvoke(new Action(window.host.Restore));}catch(InvalidOperationException){}
+                    },null,Timeout.Infinite,false);
                     window.Shown += async (s, e) => {
+                        if(Array.IndexOf(args,"--background")>=0)window.Hide();
                         try { await window.OpenBook(); }
                         catch (Exception ex) {
                             MessageBox.Show(window, ex is WebView2RuntimeNotFoundException ?
@@ -214,6 +242,7 @@ public sealed class BookWindow : Form {
                         }
                     };
                     Application.Run(window);
+                    listener.Unregister(null);
                 }
             } catch {
                 MessageBox.Show("请保留原文件，联系交接同事。", "私信助手没能打开");

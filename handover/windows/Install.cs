@@ -1,5 +1,6 @@
 using System;
 using System.IO;
+using System.IO.Compression;
 using System.Diagnostics;
 using System.Reflection;
 using System.Security.Cryptography;
@@ -10,7 +11,7 @@ using System.Text;
 
 [assembly: AssemblyTitle("小红书私信助手安装")]
 [assembly: AssemblyProduct("小红书私信助手")]
-[assembly: AssemblyVersion("1.0.0.0")]
+[assembly: AssemblyVersion("2.0.0.0")]
 
 public static class Installer {
     const string Product = "小红书私信助手";
@@ -59,7 +60,7 @@ public static class Installer {
         try {
             item.SetPath(exe);
             item.SetWorkingDirectory(Path.GetDirectoryName(exe));
-            item.SetDescription("排班、补回答和记需求");
+            item.SetDescription("扫码登录，按排班自动接待");
             item.SetIconLocation(exe, 0);
             ((IPersistFile)item).Save(shortcut, true);
         } finally { Marshal.ReleaseComObject(item); }
@@ -78,6 +79,28 @@ public static class Installer {
             return BitConverter.ToString(sha.ComputeHash(data)).Replace("-", "");
     }
 
+    static string Digest(string path) {
+        using(var stream=File.OpenRead(path))
+        using(var sha=SHA256.Create())return BitConverter.ToString(sha.ComputeHash(stream)).Replace("-","");
+    }
+    static string SafePath(string root,string name){
+        if(name.Contains(":")||name.Contains("\\")||name.Contains("..")||name.StartsWith("/"))throw new IOException();
+        string path=Path.GetFullPath(Path.Combine(root,name.Replace('/',Path.DirectorySeparatorChar)));
+        if(!path.StartsWith(root+Path.DirectorySeparatorChar,StringComparison.OrdinalIgnoreCase))throw new IOException();
+        return path;
+    }
+    static void Unpack(string stage){
+        using(var stream=typeof(Installer).Assembly.GetManifestResourceStream("Engine.zip"))
+        using(var archive=new ZipArchive(stream,ZipArchiveMode.Read)){
+            foreach(var entry in archive.Entries){
+                var dest=SafePath(stage,entry.FullName);
+                Directory.CreateDirectory(Path.GetDirectoryName(dest));
+                using(var input=entry.Open())
+                using(var output=new FileStream(dest,FileMode.CreateNew,FileAccess.Write,FileShare.None))input.CopyTo(output);
+            }
+        }
+    }
+
     static bool Intact(string target) {
         if ((File.GetAttributes(target) & FileAttributes.ReparsePoint) != 0) return false;
         foreach (string name in Files) {
@@ -85,7 +108,15 @@ public static class Installer {
             if (!File.Exists(file) || (File.GetAttributes(file) & FileAttributes.ReparsePoint) != 0 ||
                 Hash(File.ReadAllBytes(file)) != Hash(Embedded(name))) return false;
         }
-        return true;
+        string[] manifest=Encoding.UTF8.GetString(Embedded("Engine.sha")).Split(new[]{'\n'},StringSplitOptions.RemoveEmptyEntries);
+        foreach(string line in manifest){
+            var file=SafePath(target,line.Substring(65));
+            if(!File.Exists(file))return false;
+            for(string check=file;check!=target;check=Path.GetDirectoryName(check))
+                if((File.GetAttributes(check)&FileAttributes.ReparsePoint)!=0)return false;
+            if(Digest(file)!=line.Substring(0,64))return false;
+        }
+        return manifest.Length>0;
     }
 
     // Install an immutable copy per version. The book lives outside the version folder.
@@ -93,7 +124,7 @@ public static class Installer {
         if (String.IsNullOrEmpty(desktop) || !Directory.Exists(desktop))
             throw new DirectoryNotFoundException();
         root = Path.GetFullPath(root);
-        string version = Hash(File.ReadAllBytes(typeof(Installer).Assembly.Location)).Substring(0, 16);
+        string version = Digest(typeof(Installer).Assembly.Location).Substring(0, 16);
         string target = Path.Combine(root, "app-" + version);
         Directory.CreateDirectory(root);
         if ((File.GetAttributes(root) & FileAttributes.ReparsePoint) != 0)
@@ -105,6 +136,7 @@ public static class Installer {
             Directory.CreateDirectory(stage);
             try {
                 foreach (string name in Files) File.WriteAllBytes(Path.Combine(stage, name), Embedded(name));
+                Unpack(stage);
                 Directory.Move(stage, target);
             } finally {
                 if (Directory.Exists(stage)) Directory.Delete(stage, true);

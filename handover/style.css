@@ -104,3 +104,23 @@ nav button[aria-current]{box-shadow:inset 0 -2px var(--accent)}
 #addEntry,#addShift{flex:1}
 .presets button{font-size:14px}
 }
+#gate,.deskActions,.station{display:flex;align-items:center;justify-content:space-between;gap:12px}
+#gate{background:var(--tint);padding:16px;color:var(--accent);flex-wrap:wrap}
+#device{display:block;font-size:21px;letter-spacing:2px;font-family:Consolas,monospace}
+#stations{margin-top:20px;border-top:1px solid var(--line)}
+.station{min-height:66px;border-bottom:1px solid var(--line);font-size:14px}
+.station>div:first-child{flex:1;overflow-wrap:anywhere}
+.station>div:last-child:empty{display:none}
+.station span{color:var(--muted)}
+.station span.on{color:var(--accent);font-weight:600}
+.station span.error{color:var(--warning)}
+.station small{display:block;font-size:12px}
+.station button{min-height:36px;padding:6px 14px;font-size:14px}
+.deskActions{margin-top:6px;flex-wrap:wrap}
+#summary{margin:14px 0 0}
+#summary small{margin-left:10px}
+#summary p{font-size:14px}
+#scanDialog{border:1px solid var(--line);width:min(390px,94vw);padding:24px;text-align:center;color:var(--ink)}
+#scanDialog::backdrop{background:#102b2866}
+#scanDialog img{display:block;margin:16px auto;object-fit:contain}
+#scanDialog h2{margin-top:0}

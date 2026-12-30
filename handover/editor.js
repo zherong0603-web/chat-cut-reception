@@ -19,13 +19,13 @@ function action(label,click){
 const initial=document.documentElement.outerHTML;
 const today=()=>replyWindowState().localDate;
 const tomorrow=()=>new Date(Date.parse(today()+'T00:00:00Z')+86400000).toISOString().slice(0,10);
-const pages=['time','notes','demo','save'];
+const pages=['desk','time','notes','demo','save'];
 const host=window.location.origin==='https://reception.invalid'&&window.chrome?.webview;
 let writing=0,sequence=0,opening=!!host;
 const needsOnly=()=>el('kind').value==='need';
 const edited={shifts:-1,entries:-1};
 const weekdays=['一','二','三','四','五','六','日'];
-const scopeName=name=>name==='*'?'全部三个账号':name;
+const scopeName=name=>name==='*'?'全部账号':name;
 const titleFor={need:'新需求，只给同事看',draft:'答案待确认',ready:'可试用'};
 function dateName(when) {
   if(!Array.isArray(when))return when;
@@ -45,8 +45,17 @@ function showError(id,error){
   area.tabIndex=-1;
   area.focus();
 }
-let plan;
-try{plan=readBook(initial);}
+let plan,desk,scanning;
+function includeNames(data){
+  for(const row of [...data.shifts,...data.entries]){
+    const name=row.account;
+    if(typeof name==='string'&&name&&name!=='*'&&name.length<=64&&!/[<>*\p{Cc}\p{Cf}]/u.test(name)&&!accounts.includes(name)){
+      accounts.push(name);
+      for(const select of all('select.scope, select.single'))if(select.options.length)select.add(new Option(name,name));
+    }
+  }
+}
+try{includeNames(JSON.parse(el('settings').textContent));plan=readBook(initial);}
 catch{showError('issue',Error('没能读出这份本子里的安排，请打开上一份完整文件。'));return;}
 let changed=false;
 const unfinished=new Set();
@@ -75,9 +84,10 @@ if(host){
   el('mode').textContent='正在打开草稿…';
   window.bookHasPendingEdits=()=>changed||unfinished.size>0;
   host.addEventListener('message',event=>{
+    if(event.data.startsWith('desk:')){handleDesk(JSON.parse(event.data.slice(5)));return;}
     if(opening&&/^(open|previous):/.test(event.data)){
       const previous=event.data.startsWith('previous:');
-      try{plan=validatePlan(JSON.parse(event.data.slice(event.data.indexOf(':')+1)));}
+      try{const data=JSON.parse(event.data.slice(event.data.indexOf(':')+1));includeNames(data);plan=validatePlan(data);}
       catch{
         if(!previous){host.postMessage('previous');return;}
         opening=false;
@@ -88,6 +98,7 @@ if(host){
       query('.workspace').hidden=false;
       el('mode').textContent='仅存本机，不会发送私信';
       draw();
+      if(desk)go('desk');
       if(previous){
         changed=true;
         showError('issue',Error('已找回上一版。请核对最后一次修改。'));
@@ -106,6 +117,12 @@ if(host){
     if(event.data==='saved:'+writing){
       changed=false;writing=0;el('saveError').textContent='';
       feedback('已存到这台电脑，尚未启用。');
+      if(desk){
+        renderDesk();
+        const dirty=JSON.stringify(publishable(plan))!==JSON.stringify(desk.plan);
+        feedback(dirty?'已存到本机，接待设置还没更新。':'已存到本机。');
+        if(dirty)el('notice').append(action('回首页确认',()=>go('desk')));
+      }
     }else if(event.data==='error:'+writing){
       writing=0;feedback('保存失败，请检查磁盘空间。');
     }
@@ -129,6 +146,7 @@ function go(page){
   }
   draw();
   if(page==='demo')simulate();
+  if(page==='desk'&&desk)renderDesk();
   feedback();
   query('#'+section+' h1').focus({preventScroll:true});
   window.scrollTo(0,0);
@@ -377,7 +395,7 @@ function simulate(){
       action('去排班',()=>go('time')));
     return;
   }
-  const input={facts:{...facts,account_name:name},conversationId:'offline',customerText,
+  const input={facts:{...facts,account_name:name},conversationId:'offline',customerText,channel:accounts.indexOf(name)>=3?'text':'wecom',
     wecomAdded:el('added').value==='yes',wecomCardState:el('added').value==='sent'?'sent':'available'};
   const result=answerFor(composeReply,input,plan,name,now);
   root.append(node('h2',schedule.state().reason==='operator_day'?'这时由助手代班':'这时是助手的夜班'));

@@ -3,7 +3,7 @@
 <head>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'; connect-src 'none'">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'; img-src data:; connect-src 'none'">
 <title>小红书私信助手</title>
 <style>%%STYLE%%</style>
 </head>
@@ -18,6 +18,7 @@
 <div id="issue" role="alert" hidden></div>
 <div class="workspace">
 <nav aria-label="私信助手" hidden>
+<button data-page="desk" hidden><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 4h18v13H9l-6 4Z M7 9h10M7 13h6"/></svg>接待首页</button>
 <button data-page="time" aria-current="page"><svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M12 6v6l4 2"/></svg>白天排班</button>
 <button data-page="notes"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 4h18v13H9l-5 4v-4H3ZM7 9h10M7 13h6"/></svg>补回答</button>
 <button data-page="need"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M5 3h14v13l-5 5H5ZM14 21v-5h5M9 8h6M9 12h3"/></svg>记需求</button>
@@ -26,6 +27,30 @@
 </nav>
 <div class="stage">
 <div id="notice" role="status" hidden></div>
+<section id="desk" hidden>
+<h1 tabindex="-1" id="headline">正在检查账号</h1>
+<p id="guide" class="intro"></p>
+<div id="gate" hidden>
+<div>这台电脑的接班码 <strong id="device"></strong></div>
+<button id="importPermit">打开交接文件</button>
+</div>
+<div id="stations"></div>
+<p class="error" id="serviceError" role="alert"></p>
+<form id="newAccount" hidden>
+<label>小红书账号全名<input id="accountName" maxlength="64" autocomplete="off" placeholder="照着私信通里的名字填" required></label>
+<div class="actions"><button>添加</button><button type="button" class="text" id="dismissAdd">取消</button></div>
+</form>
+<div class="deskActions"><button id="addAccount" class="text" hidden>＋ 添加账号</button>
+<button class="text" id="pickHours">设置白天接待时间</button></div>
+<div id="summary"></div>
+<div class="actions"><button id="applyDesk" hidden></button></div>
+<p id="residency" class="sub" hidden>请保持电脑开机联网。关窗口后仍在后台接待，登录 Windows 后自动启动。</p>
+<dialog id="scanDialog" aria-labelledby="scanName">
+<h2 id="scanName"></h2><p id="scanHint"></p>
+<img id="loginImage" width="234" height="234" hidden alt="用这个账号的小红书扫码">
+<button type="button" id="cancelScan" class="text">取消</button>
+</dialog>
+</section>
 <section id="time">
 <h1 tabindex="-1">白天几点帮你回私信？</h1>
 <p class="intro">夜班照旧，18:00 到次日 09:00（北京时间）</p>
@@ -54,7 +79,7 @@
 <div class="actions"><button id="addShift">保存排班</button><button type="button" class="text" id="cancelShift" hidden>取消</button></div>
 </form>
 <div id="savedShifts" hidden><h2>排班草稿</h2><div id="shifts"></div>
-<details><summary>按日期看三个账号</summary><input id="lookDate" type="date" aria-label="查看日期"><div id="timelines"></div></details>
+<details><summary>按日期看各账号</summary><input id="lookDate" type="date" aria-label="查看日期"><div id="timelines"></div></details>
 </div>
 </section>
 <section id="notes" hidden>

@@ -22,6 +22,9 @@ static class Smoke {
         await app.OpenBook();
         const string ready = "document.body?.dataset.state==='ok' && document.querySelector('.workspace')?.hidden===false";
         await Until(app,ready,"offline UI startup");
+        await Until(app,"document.getElementById('device')?.innerText.length===12 && document.querySelectorAll('.station').length===3 && document.querySelectorAll('.scanButton').length===0 && !document.getElementById('importPermit').hidden && !document.getElementById('desk').hidden","waiting for a signed handover");
+        Console.WriteLine("Signed handover gate shown. No account can scan or start.");
+        await app.Web.ExecuteScriptAsync("document.querySelector('button[data-page=time]').click()");
         await Until(app, "document.querySelector('nav')?.getBoundingClientRect().width>0 && document.getElementById('addShift')?.getBoundingClientRect().bottom<=window.innerHeight && document.documentElement.scrollWidth<=window.innerWidth", "schedule visible without scrolling");
         Console.WriteLine("First screen fits the Windows app window.");
         await app.Web.ExecuteScriptAsync("document.getElementById('weekly').click();document.getElementById('allDay').click();document.getElementById('addShift').click();");
@@ -35,7 +38,7 @@ static class Smoke {
         string latest = check.Read(false);
         Require(latest.Contains("整理常见问题"), "need persisted");
         app.Web.Reload();
-        await Until(app, ready + " && document.getElementById('shifts')?.textContent.includes('18:00') && document.querySelector('nav [aria-current]')?.dataset.page==='time'", "reopen");
+        await Until(app, ready + " && document.getElementById('shifts')?.textContent.includes('18:00') && document.querySelector('nav [aria-current]')?.dataset.page==='desk'", "reopen");
         await app.Web.ExecuteScriptAsync("document.querySelector('button[data-page=need]').click()");
         await Until(app,"document.getElementById('entries')?.textContent.includes('整理常见问题')","reopened need");
         File.Delete(Path.Combine(root, "book.json"));
@@ -71,7 +74,7 @@ static class Smoke {
             string actual = Installer.Target(shortcuts[0]);
             Require(String.Equals(actual, repaired, StringComparison.OrdinalIgnoreCase), "shortcut points to repaired app");
             Console.WriteLine("Installation, shortcut, reinstall, repair and preserved draft passed.");
-            using (var app = new BookWindow(root) { Opacity = 0, ShowInTaskbar = false }) {
+            using (var app = new BookWindow(root,Path.GetDirectoryName(repaired)) { Opacity = 0, ShowInTaskbar = false }) {
                 int result = 1;
                 app.Shown += async (s,e) => {
                     try { await Rehearse(app,root); result = 0; }

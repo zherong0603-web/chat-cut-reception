@@ -13,7 +13,8 @@ import zipfile
 
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE.parent))
-from build import build, digest
+from build import build, digest, sources
+from deps import dependencies, sha256
 
 # Development-only compiler and reference assemblies. Only WebView2's redistributables
 # and their notices are bundled, never local app state, profiles or build tools.
@@ -24,7 +25,7 @@ REFS = ('microsoft.netframework.referenceassemblies.net48', '1.0.3',
 WEB = ('microsoft.web.webview2', '1.0.3405.78',
        'd035807b2aaba871e8c014759626f566e96934e6ce6f0587056ee81d5228c373')
 FRAMEWORK = ['mscorlib', 'System', 'System.Core', 'System.Drawing',
-             'System.Windows.Forms']
+             'System.Windows.Forms','System.IO.Compression','System.Web.Extensions','System.Web']
 WEBVIEW = ['Microsoft.Web.WebView2.Core.dll', 'Microsoft.Web.WebView2.WinForms.dll']
 
 
@@ -61,7 +62,39 @@ def icon():
     return table + pixels
 
 
+def bundle(cache, work, verify):
+    engine = dependencies(cache, work)
+    _, files = sources()
+    for name, data in files.items():
+        if name.startswith('reception_v2/') and '/test/' not in name and name.endswith(('.mjs', 'business-facts.json')):
+            (engine/name).parent.mkdir(parents=True,exist_ok=True)
+            (engine/name).write_bytes(data)
+    entry = engine/'handover'/'service'
+    entry.mkdir(parents=True)
+    for name in 'controller guards main permit plan runner session worker'.split()+['owner.pub']:
+        if name!='owner.pub':
+            name+='.mjs'
+        src = HERE.parent/'service'/name
+        if src.is_symlink() or not src.is_file():
+            raise ValueError('Invalid service module')
+        (entry/name).write_bytes(src.read_text(encoding='utf8').encode('utf8'))
+    manifest=[]
+    with zipfile.ZipFile(work/'Engine.zip','w',compression=zipfile.ZIP_DEFLATED,compresslevel=6) as archive:
+        for file in sorted((f for f in engine.rglob('*') if f.is_file()),key=lambda p:p.relative_to(work).as_posix()):
+            name=file.relative_to(work).as_posix()
+            manifest.append(sha256(file).upper()+' '+name+'\n')
+            info=zipfile.ZipInfo(name,(2026,1,1,0,0,0))
+            info.create_system=3
+            info.compress_type=zipfile.ZIP_DEFLATED
+            with archive.open(info,'w') as dest, file.open('rb') as src:
+                shutil.copyfileobj(src,dest,1024*1024)
+    (work/'Engine.sha').write_bytes(''.join(manifest).encode())
+    print('engine-manifest-sha256',sha256(work/'Engine.sha'),flush=True)
+    if verify:
+        subprocess.run([str(engine/'node.exe'),str(HERE/'rehearse.mjs'),str(engine)],check=True,timeout=120)
+
 def compile_app(cache, work, verify):
+    bundle(cache, work, verify)
     with package(COMPILER, cache) as z:
         for name in z.namelist():
             prefix = 'tasks/netcore/bincore/'
@@ -77,7 +110,7 @@ def compile_app(cache, work, verify):
         for lib in deps:
             source = ('lib/net462/' if lib in WEBVIEW else 'build/native/x64/' if lib.endswith('.dll') else '') + lib
             (work/lib).write_bytes(z.read(source))
-    for name in ['Install.cs','Book.cs','app.manifest']+(['Smoke.cs'] if verify else []):
+    for name in ['Install.cs','Book.cs','Host.cs','app.manifest']+(['Smoke.cs'] if verify else []):
         (work/name).write_bytes((HERE/name).read_text(encoding='utf8').encode('utf8'))
     (work/'book.html').write_bytes(build())
     (work/'book.ico').write_bytes(icon())
@@ -88,15 +121,15 @@ def compile_app(cache, work, verify):
                 '-pathmap:'+str(work)+'=src','-win32manifest:app.manifest','-win32icon:book.ico']
         args += ['-r:ref/'+f for f in refs] + ['-r:'+f for f in references]
         args += ['-resource:'+f+','+f for f in resources]
-        subprocess.run(args + [name+'.cs'], cwd=work, check=True)
+        subprocess.run(args + [name+'.cs']+(['Host.cs'] if name=='Book' else []), cwd=work, check=True)
     compile_cs('winexe','Book',WEBVIEW,['book.html'])
-    compile_cs('winexe','Install',[],['Book.exe',*deps])
+    compile_cs('winexe','Install',[],['Book.exe','Engine.zip','Engine.sha',*deps])
     if verify:
         if os.name != 'nt':
             raise OSError('Use a disposable Windows test runner.')
         compile_cs('exe','Smoke',WEBVIEW+['Book.exe','Install.exe'],[])
         try:
-            subprocess.run([str(work/'Smoke.exe')], cwd=work, check=True, timeout=95)
+            subprocess.run([str(work/'Smoke.exe')], cwd=work, check=True, timeout=165)
         finally:
             # The isolated WebView may finish flushing its profile after the form closes.
             profile = work/'隔离 安装'/'接待本'/'View'
