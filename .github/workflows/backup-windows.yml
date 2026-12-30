@@ -20,3 +20,5 @@ jobs:
         run: npm ci --ignore-scripts --no-audit --no-fund --prefix handover
       - name: Rehearse export and restore without live accounts
         run: python -B handover/test_backup.py
+      - name: Check one-click installation, repeat install, repair and local draft storage
+        run: python -B handover/windows/build_installer.py --test-windows "$env:RUNNER_TEMP/Install.exe"

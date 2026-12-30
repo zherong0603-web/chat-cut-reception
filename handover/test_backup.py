@@ -21,14 +21,14 @@ class BackupTest(unittest.TestCase):
             subprocess.run(task, check=True, cwd=folder)
             self.assertEqual([path], list(Path(folder).iterdir()))
             html = path.read_text(encoding='utf-8')
-            for phrase in ('先保存', '另存为', '文档', '双击', '备份完整', '找不到文件', '不用扫码', '不影响原电脑', '打开方式', '接班通知'):
+            for phrase in ('白天排班', '补回答', '记需求', '试回复', '交接文件', '不会发送', '保存排班', '午休', '全天'):
                 self.assertIn(phrase, html)
-            self.assertIn('小红书私信接待备份-' + re.search(r'<time datetime="([0-9-]+)"', html)[1], html)
-            front = html.split('<details', 1)[0]
+            for old in ('另存为', '第一次在 Windows', 'Ctrl + J', '接班通知', '先看这里', '安装人员用'):
+                self.assertNotIn(old, html)
+            front = html.split('<section id="save"', 1)[0]
             self.assertNotIn('源码', front)
             self.assertNotIn('ZIP', front)
             self.assertNotIn('GitHub', front)
-            self.assertLess(html.index('找不到文件'), html.index('id="export"'))
             self.assertIn('请勿公开分享', html)
             self.assertIn("connect-src 'none'", html)
             self.assertIn('id="export" type="button" disabled', html)
@@ -38,6 +38,7 @@ class BackupTest(unittest.TestCase):
             self.assertIn(hashlib.sha256(payload).hexdigest(), html)
             subprocess.run(['node', str(ROOT/'handover/test_page.mjs'), str(path)], check=True)
             subprocess.run(['node', str(ROOT/'handover/test_editor.cjs'), str(path)], check=True)
+            subprocess.run(['node', str(ROOT/'handover/test_host.cjs'), str(path)], check=True)
             with zipfile.ZipFile(io.BytesIO(payload)) as archive:
                 self.assertIsNone(archive.testzip())
                 names = archive.namelist()

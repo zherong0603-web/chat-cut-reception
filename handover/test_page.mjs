@@ -30,8 +30,7 @@ async function openPage(data, webCrypto) {
   assert.equal(blob,undefined);
   if (document.body.dataset.state==='ok') {
     assert.equal(nodes.status.textContent,'备份完整');
-    assert.match(nodes.lead.textContent,/文件夹/);
-    assert.match(nodes.lead.textContent,/关掉/);
+    assert.match(nodes.lead.textContent,/不影响原电脑/);
     assert.equal(nodes.export.disabled,false);
     onClick();
     assert.equal(count,1);

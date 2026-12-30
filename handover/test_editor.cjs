@@ -37,7 +37,7 @@ async function run(){
   a.goto('time');
   const name='运去哪（YQN）海外仓';
   a.set('sAccount',name);
-  a.d.querySelector('input[value=week]').click();
+  a.id('weekly').click();
   a.id('daily').click();a.id('addShift').click();
   assert.match(a.id('shifts').textContent,/每天.*12:00 到 13:00/);
   a.id('addShift').click();assert.match(a.id('shiftError').textContent,/重叠/);
@@ -46,9 +46,9 @@ async function run(){
   assert.match(a.id('demoResult').textContent,/助手代班/);
   a.set('dAccount','运去哪');assert.match(a.id('demoResult').textContent,/由你来回/);
   a.goto('notes');
-  a.set('kind','need');a.set('question','每周五看汇总');a.id('addEntry').click();
+  a.goto('need');a.set('question','每周五看汇总');a.id('addEntry').click();
   const question='美国仓的发货要求是什么？';
-  a.set('question',question);a.set('note','先问仓库负责人。');a.id('addEntry').click();
+  a.goto('notes');a.set('kind','draft');a.set('question',question);a.set('note','先问仓库负责人。');a.id('addEntry').click();
   a.set('find','美国仓');a.click('entries','修改');a.set('kind','ready');
   assert.equal(a.id('answer').value,'');a.id('addEntry').click();
   assert.ok(a.id('entryError').textContent);
@@ -69,7 +69,7 @@ async function run(){
   a.set('dText','仅作临时试问');
   const file=await a.save();a.close();
   const b=await open(file);
-  assert.match(b.id('entries').textContent,/每周五看汇总/);
+  b.goto('need');assert.match(b.id('entries').textContent,/每周五看汇总/);b.goto('notes');
   assert.match(b.id('entries').textContent,/先问仓库负责人/);
   assert.match(b.id('shifts').textContent,/每天.*12:00 到 13:00/);
   b.goto('time');
@@ -78,7 +78,7 @@ async function run(){
   const second=await b.save();b.close();
   const c=await open(second);
   assert.match(c.id('shifts').textContent,/已暂停.*13:45/);
-  c.goto('notes');c.click('entries','删除');c.click('entries','确定删除');
+  c.goto('need');c.click('entries','删除');c.click('entries','确定删除');
   assert.doesNotMatch(c.id('entries').textContent,/每周五看汇总/);
   c.close();
   const {readBook,publishable}=await import('../reception_v2/operator-plan.mjs');
