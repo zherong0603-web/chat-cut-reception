@@ -75,9 +75,15 @@ async function start(){
   assert.match(b.id('issue').textContent,/上一版/);
   b.w.close();
   const c=await start();
-  c.deliver('open:{"version":1}');c.deliver('previous:null');
+  c.deliver('open:{"version":1}');assert.equal(c.requests.shift(),'previous');c.deliver('previous:null');
   assert.equal(c.visible(),false);
   assert.ok(c.id('issue').textContent);
+  c.deliver('desk:'+JSON.stringify({type:'status',locked:false,plan:{version:1,shifts:[],entries:[]},
+    slots:[{name:'测试',id:'one',on:true,status:'working'}]}));
+  assert.ok(c.visible());assert.equal(c.id('desk').hidden,false);
+  assert.equal(c.id('pickHours').hidden,true);
+  c.id('stations').querySelector('button').click();
+  assert.equal(c.requests.shift(),'desk:'+JSON.stringify({op:'pause',id:'one'}));
   c.w.close();
   const d=await start();
   const base={version:1,shifts:[],entries:[]};

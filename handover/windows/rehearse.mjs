@@ -14,7 +14,7 @@ assert.match(process.versions.node, /^24\./);
 const engine = realpathSync.native(process.argv[2]);
 const file = name => path.join(engine, name);
 assert.equal(path.relative(realpathSync.native(process.execPath), realpathSync.native(file('node.exe'))), '');
-const home = mkdtempSync(path.join(tmpdir(), '接待 测试 '));
+const home = realpathSync.native(mkdtempSync(path.join(tmpdir(), '接待 测试 ')));
 try {
   const dbFile = path.join(home, 'test.sqlite');
   const token = randomUUID();

@@ -9,7 +9,14 @@ function hideScan(){
   el('loginImage').hidden=true;
   if(el('scanDialog').open)el('scanDialog').close();
 }
+function openRecovery(){
+  query('.workspace').hidden=false;
+  for(const b of all('nav button'))b.hidden=b.dataset.page!=='desk';
+  plan=desk.plan;
+  go('desk');
+}
 function handleDesk(m){
+  if(m.type==='focus'&&desk&&!opening){go('desk');return;}
   if(m.type==='error'){
     if(m.code==='stopped'){
       hideScan();el('mode').textContent='接待已停止';
@@ -48,7 +55,8 @@ function handleDesk(m){
   query('#save .sub').textContent='导出的文件只能看设置，不能登录或接待。';
   el('saveBook').textContent='导出备份';
   query('#kind option[value=ready]').textContent='确认后用于回复';
-  if(first&&!opening)go('desk');
+  if(damaged&&!opening)openRecovery();
+  else if(first&&!opening)go('desk');
   else renderDesk();
 }
 function renderDesk(){
@@ -66,7 +74,9 @@ function renderDesk(){
     login?login.name+' 需要登录。其他账号照常运行。':running?'到点自动回复，休息时保持登录。':'用每个账号分别扫码。登录后先不发消息。';
   el('gate').hidden=!locked;
   el('device').textContent=device;
-  el('addAccount').hidden=locked;
+  el('addAccount').hidden=locked||damaged;
+  el('pickHours').hidden=damaged;
+  if(damaged)el('newAccount').hidden=true;
   el('residency').hidden=!running&&!added.length;
   const table=empty('stations');
   const names={locked:'等待交接',login:'待扫码',linked:'已登录，待开始',saved:'已保存登录，启动时复查',
@@ -101,7 +111,7 @@ function renderDesk(){
   for(const s of extra)info.append(node('p',scopeName(s.account)+'　'+dateName(s.when)+'　'+s.start+' 到 '+s.end));
   if(dirty)info.append(node('p','排班或回答有修改，确认后生效。','sub'));
   const apply=el('applyDesk');
-  apply.hidden=locked||(!added.length&&!(running&&dirty));
+  apply.hidden=locked||damaged||(!added.length&&!(running&&dirty));
   apply.textContent=added.length?(dirty?'确认排班和回答，开始接待（':'开始接待（')+added.length+' 个账号）':'更新接待设置';
   apply.onclick=()=>applyChanges(added.map(s=>s.id));
 }

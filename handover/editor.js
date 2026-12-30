@@ -45,7 +45,7 @@ function showError(id,error){
   area.tabIndex=-1;
   area.focus();
 }
-let plan,desk,scanning;
+let plan,desk,scanning,damaged=false;
 function includeNames(data){
   for(const row of [...data.shifts,...data.entries]){
     const name=row.account;
@@ -91,8 +91,11 @@ if(host){
       catch{
         if(!previous){host.postMessage('previous');return;}
         opening=false;
+        damaged=true;
         el('mode').textContent='未打开草稿';
-        return showError('issue',Error('草稿没有读出来。请保留文件，联系交接同事。'));
+        showError('issue',Error('草稿损坏，不能改排班和回答。原来的接待设置保留。'));
+        if(desk)openRecovery();
+        return;
       }
       opening=false;
       query('.workspace').hidden=false;

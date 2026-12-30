@@ -204,6 +204,7 @@ public sealed class BookWindow : Form {
             closing = true;
             BeginInvoke(new Action(Close));
         }
+        if(!closing)host.KeepOpen();
         asking = false;
     }
 

@@ -1,10 +1,8 @@
 using System;
 using System.Diagnostics;
 using System.IO;
-using System.Reflection;
 using System.Runtime.InteropServices;
 using System.Text;
-using System.Threading.Tasks;
 using System.Windows.Forms;
 using System.Security.Principal;
 using Microsoft.Win32;
@@ -25,6 +23,7 @@ public sealed class Host : IDisposable {
     bool closed;
     public bool Active {get;private set;}
     public bool Quitting {get;private set;}
+    public void KeepOpen(){Quitting=false;}
     const string Label="YqnReceptionBook";
     const string Run=@"Software\Microsoft\Windows\CurrentVersion\Run";
     const string Unavailable="{\"type\":\"error\",\"code\":\"unavailable\"}";
@@ -35,7 +34,7 @@ public sealed class Host : IDisposable {
         form=window;post=send;
         tray=new NotifyIcon {Icon=window.Icon,Text="小红书私信助手",ContextMenuStrip=new ContextMenuStrip()};
         tray.DoubleClick+=(s,e)=>Restore();
-        tray.BalloonTipClicked+=(s,e)=>Restore();
+        tray.BalloonTipClicked+=(s,e)=>{Restore();post("{\"type\":\"focus\"}");};
         tray.ContextMenuStrip.Items.Add("打开私信助手",null,(s,e)=>Restore());
         tray.ContextMenuStrip.Items.Add("退出并停止本机接待",null,(s,e)=>{Quitting=true;window.Close();});
         restart.Tick+=(s,e)=>{restart.Stop();Start();};

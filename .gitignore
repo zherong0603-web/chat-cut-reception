@@ -9,3 +9,6 @@ reception_v2/config/account.local.json
 
 # Local checks for the portable editor
 /handover/node_modules/
+
+# Private, machine-specific handover files
+*.yqn
