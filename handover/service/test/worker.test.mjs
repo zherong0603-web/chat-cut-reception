@@ -52,7 +52,7 @@ function networkPage(f) {
 // Only the transport and clock are simulated. The scope and sidebar validators,
 // orchestrator, native receipt checks and persistent outbox all run unchanged.
 function fixture(t, start=night) {
-  const home = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'inbox-worker-')));
+  const home = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), 'inbox-worker-')));
   t.after(() => fs.rmSync(home, {recursive:true, force:true}));
   const file = path.join(home,'reception-v2.sqlite3');
   const read = sql => {

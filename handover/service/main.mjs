@@ -51,7 +51,11 @@ input.on('line',line=>{
     cmd=JSON.parse(line);
     if(!desk){
       if(cmd.op!=='hello'||!path.isAbsolute(process.argv[2]))throw Error('bad_start');
-      desk=createDesk({home:path.join(process.argv[2],'Reception'),binding:cmd.binding,launch,notify});
+      const home=process.argv[2];
+      if(!fs.lstatSync(home).isDirectory())throw Error('bad_home');
+      const folder=path.join(fs.realpathSync.native(home),'Reception');
+      if(fs.existsSync(folder)&&!fs.lstatSync(folder).isDirectory())throw Error('bad_home');
+      desk=createDesk({home:folder,binding:cmd.binding,launch,notify});
       return desk.dispatch({op:'list'});
     }
     if(cmd.op==='apply'){

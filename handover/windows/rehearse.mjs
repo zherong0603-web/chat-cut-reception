@@ -69,6 +69,8 @@ try {
       assert.equal(previous, pass === 0 ? null : token + (pass-1));
     } finally { await context.close(); }
   }
+  const {offlineInbox}=await import('./offline-inbox.mjs');
+  await offlineInbox(engine,home,chromium,shell);
   console.log('Windows x64 engine verified. SQLite reopened, service loaded, profile restored twice.');
 } finally {
   rmSync(home, {recursive:true, force:true, maxRetries:15, retryDelay:100});

@@ -9,6 +9,10 @@ const safeName=s=>typeof s==='string'&&s.length>0&&s.length<=64&&s===s.trim()&&!
 const key=s=>s.normalize('NFKC').replace(/\s/g,'').toLowerCase();
 const fail=code=>{throw Error(code);};
 const same=(a,b)=>JSON.stringify(a)===JSON.stringify(b);
+function assigned(plan,name){
+  const own=r=>r.account==='*'||r.account===name;
+  return [plan.shifts.filter(own),plan.entries.filter(own)];
+}
 const okId=id=>typeof id==='string'&&/^[a-f0-9]{24}$/.test(id);
 
 export function createDesk({home,binding,launch,notify,clock=Date.now,timer=setTimeout,permit=readPermit}){
@@ -31,7 +35,7 @@ export function createDesk({home,binding,launch,notify,clock=Date.now,timer=setT
     if(!safeName(row.name)||!/^[a-f0-9-]{36}$/.test(row.id)||rt.has(row.id)||
       (row.uid!==null&&!okId(row.uid))||typeof row.on!=='boolean'||
       (row.on&&(!row.uid||!Number.isSafeInteger(row.cutoverMs)||row.cutoverMs<=0)))fail('bad_slot');
-    rt.set(row.id,{status:row.mustScan?row.mustScan:row.on?'recovering':row.linked?'saved':'login',attempt:0,misses:0});
+    rt.set(row.id,{status:row.mustScan?row.mustScan:row.on?'recovering':row.paused&&row.linked?'paused':row.linked?'saved':'login',attempt:0,misses:0});
   }
   if(!base.length&&(state.rows.length||state.token)||state.rows.length<base.length)fail('locked');
   state.rows.forEach((s,i)=>{
@@ -127,7 +131,7 @@ export function createDesk({home,binding,launch,notify,clock=Date.now,timer=setT
       if(!r.next&&scan&&code==='linked'){
         if(!okId(result.uid)||(s.uid&&s.uid!==result.uid)||state.rows.some(o=>o.id!==id&&o.uid===result.uid))
           code='account_mismatch';
-        else change(id,{uid:result.uid,linked:true,mustScan:null});
+        else change(id,{uid:result.uid,linked:true,mustScan:null,paused:false});
       }else if(code==='linked')code='unexpected';
       finish(id,job,mode,code);
     });
@@ -153,19 +157,19 @@ export function createDesk({home,binding,launch,notify,clock=Date.now,timer=setT
       save({...state,rows:[...state.rows,s]});initialize(s);
     }else if(op==='resume'){
       const s=row(id),r=rt.get(id);
-      if(!s||s.on||s.mustScan||!s.linked||!['saved','paused'].includes(r.status))fail('scan_first');
-      change(id,{on:true,cutoverMs:clock()});begin(id,false);
+      if(!s||s.on||s.mustScan||!s.linked||r.status!=='paused')fail('scan_first');
+      change(id,{on:true,paused:false,cutoverMs:clock()});begin(id,false);
     }else if(op==='apply'){
       const plan=publishable(cmd.plan,state.rows.map(x=>x.name));
-      const changePlan=!same(plan,state.plan);
+      const previous=state.plan;
       const ids=cmd.start;
       if(!Array.isArray(ids)||ids.some(k=>!row(k)?.linked||row(k).on||!['linked','saved'].includes(rt.get(k)?.status)))fail('scan_first');
-      save({...state,plan,rows:state.rows.map(x=>ids.includes(x.id)&&!x.on?{...x,on:true,cutoverMs:clock()}:x)});
+      save({...state,plan,rows:state.rows.map(x=>ids.includes(x.id)&&!x.on?{...x,on:true,paused:false,cutoverMs:clock()}:x)});
       for(const s of state.rows){
         if(!s.on)continue;
         const r=rt.get(s.id);
         if(ids.includes(s.id))begin(s.id,false);
-        else if(changePlan&&!s.mustScan&&!r.next&&!['wrong','auth','scanning','stopping'].includes(r.status))stop(s.id,()=>{begin(s.id,false);report();});
+        else if(!same(assigned(plan,s.name),assigned(previous,s.name))&&!s.mustScan&&!r.next&&!['wrong','auth','scanning','stopping'].includes(r.status))stop(s.id,()=>{begin(s.id,false);report();});
       }
     }else{
       const s=row(id),r=rt.get(id);
@@ -177,7 +181,7 @@ export function createDesk({home,binding,launch,notify,clock=Date.now,timer=setT
       }else if(op==='cancel'&&r.status==='scanning'){
         stop(id,()=>{r.status=s.mustScan||idle(s);report();});
       }else if(op==='pause'){
-        change(id,{on:false});
+        change(id,{on:false,paused:true});
         stop(id,()=>{r.status=s.mustScan|| (s.linked?'paused':'login');report();});
       }else fail('invalid');
     }

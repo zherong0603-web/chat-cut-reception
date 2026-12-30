@@ -20,7 +20,7 @@ export const chromium={
 };
 
 function fixture(t, patch={}) {
-  const dir=fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(),'session-test-')));
+  const dir=fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(),'session-test-')));
   const profileDir=path.join(dir,'isolated-browser-profile');
   const previous=process.env.XHS_PLAYWRIGHT_MODULE,exe=process.env.XHS_BROWSER_EXECUTABLE;
   process.env.XHS_PLAYWRIGHT_MODULE=fileURLToPath(import.meta.url);

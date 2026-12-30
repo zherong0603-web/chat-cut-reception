@@ -23,4 +23,5 @@ jobs:
       - name: Verify isolated account and handover logic
         run: node --test --test-reporter=dot handover/service/test/*.test.mjs
       - name: Check one-click installation, repeat install, repair and local draft storage
+        if: always() && !cancelled()
         run: python -B handover/windows/build_installer.py --test-windows "$env:RUNNER_TEMP/Install.exe"

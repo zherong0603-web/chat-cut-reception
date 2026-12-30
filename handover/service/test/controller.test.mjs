@@ -112,6 +112,7 @@ test('temporary failure recovers without alert. Repeated login failure pauses on
   assert.equal(events.filter(m=>m.type==='qr').at(-1).image,'');
   dispatch('apply',null,{start:[],plan:revised});scan.end({code:'linked',uid:rows[0].accountId});
   assert.equal(snap().slots[0].status,'auth');
+  assert.equal(calls[3].stopped,undefined);
   const count=calls.length;start();
   assert.equal(calls.length,count+1);assert.equal(calls.at(-1).spec.account.accountName,accounts[1]);
   dispatch('scan',a);calls.at(-1).end({code:'qr_timeout'});t.mock.timers.tick(60000);
@@ -138,4 +139,18 @@ test('handover exports suppression keys for all previous sends, refuses in-fligh
     assert.deepEqual(collectGuards(db,'one').sort(),['sent','prepared','uncertain'].map(s=>guardKey('one','client',s)).sort());
     put.run('unknown','sending');assert.throws(()=>collectGuards(db,'one'));
   }finally{db.close();}
+});
+
+test('a paused account stays paused across a restart and only changed schedules restart',t=>{
+  const {unlock,dispatch,link,calls,activate,snap,start}=setup(t);
+  unlock();const a=link(0),b=link(1);activate(a,b);
+  const first=calls[2],second=calls[3];
+  dispatch('apply',null,{plan:revised,start:[]});
+  assert.equal(first.stopped,true);assert.equal(second.stopped,undefined);
+  first.end();dispatch('pause',a);calls.at(-1).end();start();
+  assert.equal(snap().slots[0].status,'paused');
+  const c=link(2);
+  assert.throws(()=>dispatch('apply',null,{plan:revised,start:[a,c]}),/scan_first/);
+  dispatch('apply',null,{plan:revised,start:[c]});
+  assert.deepEqual(snap().slots.map(s=>s.on),[false,true,true]);
 });
