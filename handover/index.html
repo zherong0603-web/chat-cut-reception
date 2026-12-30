@@ -1,0 +1,117 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'; connect-src 'none'">
+<title>小红书私信接待备份 · %%STAMP%%</title>
+<style>
+*{box-sizing:border-box}
+:root{--accent:#006857;--ink:#192728;--secondary:#516465;--line:#dce5e3}
+body{margin:0;background:#fff;color:var(--ink);font:16px/1.72 "Microsoft YaHei UI","PingFang SC",system-ui,sans-serif}
+main{width:min(680px,calc(100% - 44px));margin:clamp(24px,6vh,68px) auto}
+header,.row,footer,.status,summary{display:flex;align-items:center;justify-content:space-between;gap:12px}
+header{font-weight:650;padding-bottom:18px;border-bottom:2px solid var(--ink)}
+.brand{display:flex;align-items:center;gap:10px}
+svg{display:block;flex:none}
+time,footer,.hint{font-size:13px;color:var(--secondary);font-weight:400;font-variant-numeric:tabular-nums}
+section{padding:32px 0}
+.status{justify-content:flex-start;color:var(--accent);font-size:14px;font-weight:650;gap:8px}
+[data-state=failed] .status{color:#a03321}
+h1{margin:10px 0 8px;font-size:clamp(24px,4.5vw,32px);line-height:1.4;letter-spacing:-.02em}
+p{margin:0;color:var(--secondary)}
+h2{font-size:14px;font-weight:500;color:var(--secondary);margin:0}
+.row{justify-content:flex-start;padding:14px 0;border-top:1px solid var(--line);gap:24px}
+.row h2{min-width:70px}
+.row>div{font-size:15px;font-weight:550}
+.accounts{display:flex;flex-wrap:wrap;column-gap:18px;row-gap:2px}
+details{border-block:1px solid var(--line)}
+summary{padding:18px 0;cursor:pointer;font-weight:650;color:var(--accent);list-style:none}
+summary::-webkit-details-marker{display:none}
+summary:after{content:"+";font-size:22px;line-height:1}
+details[open] summary:after{content:"−"}
+details p{font-size:15px;margin:0 0 16px}
+button{display:inline-flex;align-items:center;gap:8px;border:0;background:var(--accent);font:inherit;font-size:15px;font-weight:600;padding:10px 18px;color:white;cursor:pointer}
+button:disabled{opacity:.45;cursor:default}
+button:hover:enabled{background:#005245}
+:focus-visible{outline:3px solid #008d77;outline-offset:4px}
+.hint{margin:10px 0 18px}
+footer{padding-top:18px}
+[hidden]{display:none!important}
+@media(max-width:540px){
+ header,footer,.row{align-items:flex-start;flex-direction:column;gap:5px}
+ .accounts{flex-direction:column}
+ section{padding:24px 0}
+}
+</style>
+</head>
+<body>
+<main>
+<header>
+<div class="brand">
+<svg aria-hidden="true" width="26" height="26" viewBox="0 0 26 26" fill="none" stroke="#006857" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M4 3h18a1 1 0 0 1 1 1v14a1 1 0 0 1-1 1H11l-6 4v-4H4a1 1 0 0 1-1-1V4a1 1 0 0 1 1-1Z"/><path d="M8 9h10M8 13h6"/></svg>
+小红书私信接待</div>
+<time datetime="%%STAMP%%">备份日期　%%DATE%%</time>
+</header>
+<section aria-live="polite">
+<div class="status">
+<svg hidden id="tick" aria-hidden="true" width="18" height="18" viewBox="0 0 18 18"><circle cx="9" cy="9" r="9" fill="currentColor"/><path d="m5 9 2.6 2.6L13 6.2" stroke="white" stroke-width="1.8" fill="none"/></svg>
+<span id="status">尚未检查备份</span></div>
+<h1 id="headline">请先保存文件，再双击打开</h1>
+<p id="lead">聊天窗口可能只显示预览。请用电脑打开保存好的原文件。</p>
+</section>
+<div class="row"><h2>接待账号</h2><div class="accounts"><span>运去哪海外仓</span><span>运去哪（YQN）海外仓</span><span>运去哪</span></div></div>
+<div class="row"><h2>接待时间</h2><div>每天 18:00 至次日 09:00（北京时间）</div></div>
+<div class="row"><h2>备份内容</h2><div>接待源码、回复话术、企微发卡规则和日报程序</div></div>
+<details>
+<summary>换电脑接班时再看</summary>
+<p>先约好白天交接。负责人会先检查 Windows 电脑，再逐个账号停用旧机接待。收到通知后，你只需按提示扫码。</p>
+<p>交接时先核实账号和企微名片，再连续两次读取私信。晚班有新咨询后，分别确认文字和名片是否送达。</p>
+<button id="export" type="button" disabled><svg aria-hidden="true" width="17" height="17" viewBox="0 0 18 18" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round"><path d="M9 2v9M5 7l4 4 4-4M2 12v4h14v-4"/></svg>另存接待源码（ZIP）</button>
+<p class="hint">内含公司账号和名片标识，请勿公开分享或运行脚本。原程序在 Mac 上运行，Windows 接班前还需适配和验证。</p>
+<p id="download-note" role="status" hidden></p>
+</details>
+<footer><span>仅供接班人保管 · 不含密码和客户记录</span><span>版本 %%VERSION%%</span></footer>
+</main>
+<script type="application/octet-stream" id="source">%%DATA%%</script>
+<script>
+(async function(){
+  const byId=id=>document.getElementById(id);
+  const report=(state,status,title,lead)=>{
+    document.body.dataset.state=state;
+    byId('status').textContent=status;
+    byId('headline').textContent=title;
+    byId('lead').textContent=lead;
+    byId('tick').toggleAttribute('hidden',state!=='ok');
+  };
+  if(!window.crypto || !window.crypto.subtle) {
+    report('unavailable','还没检查文件','请用电脑打开原文件','请把文件保存到电脑，再用 Edge 或 Chrome 打开。无需扫码。');
+    return;
+  }
+  try{
+    const bytes=Uint8Array.from(atob(byId('source').textContent.trim()),c=>c.charCodeAt(0));
+    if(bytes.length!==%%SIZE%%) throw Error();
+    const sum=new Uint8Array(await crypto.subtle.digest('SHA-256',bytes));
+    if(Array.from(sum,x=>x.toString(16).padStart(2,'0')).join('')!=='%%DIGEST%%')throw Error();
+    const button=byId('export');
+    button.addEventListener('click',()=>{
+      const url=URL.createObjectURL(new Blob([bytes],{type:'application/zip'}));
+      const link=document.createElement('a');
+      link.download='小红书接待源码-%%STAMP%%.zip';
+      link.href=url;
+      document.body.append(link);
+      link.click();
+      link.remove();
+      setTimeout(()=>URL.revokeObjectURL(url),60000);
+      byId('download-note').hidden=false;
+      byId('download-note').textContent='请在下载列表查看 ZIP。仅供接班人使用。';
+    });
+    button.disabled=false;
+    report('ok','备份完整','保存好这个文件就行','现在可以关掉页面。无需安装或扫码，打开备份不会切换账号，也不会回复客户。');
+  }catch{
+    report('failed','备份未通过检查','请重新接收原文件','这份文件里的程序可能不完整。请保留原备份，联系发件人重新发一份。');
+  }
+})();
+</script>
+</body>
+</html>
