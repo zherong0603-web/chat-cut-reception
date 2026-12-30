@@ -37,6 +37,7 @@ class BackupTest(unittest.TestCase):
             payload = base64.b64decode(value, validate=True)
             self.assertIn(hashlib.sha256(payload).hexdigest(), html)
             subprocess.run(['node', str(ROOT/'handover/test_page.mjs'), str(path)], check=True)
+            subprocess.run(['node', str(ROOT/'handover/test_editor.cjs'), str(path)], check=True)
             with zipfile.ZipFile(io.BytesIO(payload)) as archive:
                 self.assertIsNone(archive.testzip())
                 names = archive.namelist()
@@ -55,7 +56,7 @@ class BackupTest(unittest.TestCase):
             # Run from the recipient's clean directory without Git, network, accounts or a database.
             subprocess.run(['node','handover/check.mjs'], cwd=Path(folder)/'恢复', check=True)
             suites = sorted(str(p) for p in (Path(folder)/'恢复/reception_v2/test').glob('*.test.mjs'))
-            self.assertEqual(len(suites), 3)
+            self.assertEqual(len(suites), 4)
             subprocess.run(['node','--test', '--test-reporter=dot', *suites], cwd=Path(folder)/'恢复', check=True)
             self.assertFalse(any((Path(folder)/'恢复').glob('.runtime*')))
             (Path(folder)/'恢复/reception_v2/sender.mjs').write_text('bad')

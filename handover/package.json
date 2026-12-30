@@ -1,0 +1,7 @@
+{
+  "name": "offline-book-checks",
+  "private": true,
+  "devDependencies": {
+    "jsdom": "26.1.0"
+  }
+}

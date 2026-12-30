@@ -6,3 +6,6 @@ __pycache__/
 reception_v2/config/account.local.json
 .runtime-*/
 .worktrees/
+
+# Local checks for the portable editor
+/handover/node_modules/

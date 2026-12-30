@@ -16,5 +16,7 @@ jobs:
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
         with:
           node-version: '24.16.0'
+      - name: Install pinned development-only editor checks
+        run: npm ci --ignore-scripts --no-audit --no-fund --prefix handover
       - name: Rehearse export and restore without live accounts
         run: python -B handover/test_backup.py

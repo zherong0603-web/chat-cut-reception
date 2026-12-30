@@ -22,10 +22,10 @@ comment-reader.mjs comment-view.mjs community-handoff.mjs config/account.example
 config/business-facts.json contact.mjs create-launch-agent.mjs daily-report.mjs
 db.mjs domain.mjs draw_handoff.py handoff-view.mjs hourly-handoff.mjs
 inbox-guard.mjs launch-reception-v2.sh legacy-blocklist.mjs local_shift.py
-main.mjs notifier-store.mjs orchestrator.mjs recovery-notice.mjs relief-shift.mjs
+main.mjs operator-plan.mjs operator-import.mjs notifier-store.mjs orchestrator.mjs recovery-notice.mjs relief-shift.mjs
 relogin-service.mjs reply-schedule.mjs report_guard.py responder.mjs runtime.mjs
 scan-login.mjs scheduled-check.mjs scope.mjs sender.mjs shift-check.mjs sidebar.mjs
-test/responder.test.mjs test/native-receipts.test.mjs test/sender.test.mjs
+test/operator-plan.test.mjs test/responder.test.mjs test/native-receipts.test.mjs test/sender.test.mjs
 """.split()
 EXTRAS = ['handover/check.mjs', 'handover/RESTORE.md']
 
@@ -70,6 +70,26 @@ def sources():
     return version, files
 
 
+def web_rules(files):
+    # Reuse the reviewed sender decisions and Shanghai times. The example
+    # has a fixed fictitious conversation ID, so no browser hashing is needed.
+    def source(name):
+        text = files['reception_v2/'+name+'.mjs'].decode()
+        return re.sub(r'^import .*?;\n|^export ', '', text, flags=re.M)
+    domain = source('domain').split('function contentHash(', 1)[0]
+    responder = source('responder')
+    call = "crypto.createHash('sha256').update(String(value)).digest()[0]"
+    if responder.count(call) != 1:
+        raise ValueError('请复核示例话术选择方法')
+    responder = responder.replace(call, str(hashlib.sha256(b'offline').digest()[0]))
+    rules = '\n'.join([domain, source('reply-schedule'), responder, source('operator-plan'),
+        'const facts='+files['reception_v2/config/business-facts.json'].decode()+';',
+        (HERE/'editor.js').read_text(encoding='utf8')])
+    if re.search(r'</script|^import |^export ', rules, re.I | re.M):
+        raise ValueError('接待本脚本格式不正确')
+    return rules
+
+
 def build():
     version, files = sources()
     today = datetime.now(BJ).date()
@@ -90,7 +110,8 @@ def build():
     template = (HERE/'index.html').read_text(encoding='utf8')
     fields = dict(DATE=today.strftime('%Y 年 %m 月 %d 日'), STAMP=today.isoformat(),
                   VERSION=version[:10], DIGEST=digest(payload), SIZE=str(len(payload)),
-                  DATA=base64.b64encode(payload).decode('ascii'))
+                  DATA=base64.b64encode(payload).decode('ascii'), EDITOR=web_rules(files),
+                  STYLE=(HERE/'style.css').read_text(encoding='utf8'))
     for key, value in fields.items():
         template = template.replace('%%' + key + '%%',value)
     if '%%' in template:

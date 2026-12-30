@@ -4,105 +4,164 @@
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'; connect-src 'none'">
-<title>小红书私信接待备份 · %%STAMP%%</title>
-<style>
-*{box-sizing:border-box}
-:root{--accent:#006857;--ink:#192728;--secondary:#516465;--line:#dce5e3}
-body{margin:0;background:#fff;color:var(--ink);font:16px/1.72 "Microsoft YaHei UI","PingFang SC",system-ui,sans-serif}
-main{width:min(680px,calc(100% - 44px));margin:clamp(24px,6vh,68px) auto}
-header,footer,.status,summary{display:flex;align-items:center;justify-content:space-between;gap:12px}
-header{font-weight:650;padding-bottom:18px;border-bottom:2px solid var(--ink)}
-.brand{display:flex;align-items:center;gap:10px}
-svg{display:block;flex:none}
-time,footer,.hint{font-size:13px;color:var(--secondary);font-weight:400;font-variant-numeric:tabular-nums}
-section{padding:32px 0}
-.status{justify-content:flex-start;color:var(--secondary);font-size:17px;font-weight:650;gap:8px}
-[data-state=ok] .status{color:var(--accent)}
-[data-state=failed] .status{color:#a03321}
-h1{margin:10px 0 8px;font-size:clamp(24px,4.5vw,32px);line-height:1.4;letter-spacing:-.02em}
-p{margin:0;color:var(--secondary)}
-h2{font-size:19px;line-height:1.55;margin:0 0 6px}
-strong{font-weight:650;color:var(--ink)}
-.steps{counter-reset:step;list-style:none;margin:0 0 12px;padding:0}
-.steps li{position:relative;padding:19px 0 19px 43px;border-top:1px solid var(--line);counter-increment:step}
-.steps li:before{position:absolute;left:0;top:20px;content:counter(step);color:var(--accent);border:1px solid currentColor;border-radius:50%;text-align:center;font:600 15px/26px system-ui;width:26px;height:26px}
-.steps p+p{margin-top:6px}
-.filename{font-size:15px;overflow-wrap:anywhere;color:var(--ink);font-weight:600}
-details{border-top:1px solid var(--line)}
-details:last-of-type{border-bottom:1px solid var(--line)}
-details ol{padding-left:1.4em}
-details li{padding:3px 0}
-details p:last-child{margin-bottom:18px}
-.tech{font-size:14px;color:var(--secondary)}
-summary{padding:18px 0;cursor:pointer;font-weight:650;color:var(--accent);list-style:none}
-summary::-webkit-details-marker{display:none}
-summary:after{content:"+";font-size:22px;line-height:1}
-details[open] summary:after{content:"−"}
-details p{font-size:15px;margin:0 0 16px}
-button{display:inline-flex;align-items:center;gap:8px;border:0;background:var(--accent);font:inherit;font-size:15px;font-weight:600;padding:10px 18px;color:white;cursor:pointer}
-button:disabled{opacity:.45;cursor:default}
-button:hover:enabled{background:#005245}
-:focus-visible{outline:3px solid #008d77;outline-offset:4px}
-.hint{margin:10px 0 18px}
-footer{padding-top:18px}
-[hidden]{display:none!important}
-@media(max-width:540px){
- header,footer{align-items:flex-start;flex-direction:column;gap:5px}
- .steps li{padding-left:38px}
- .steps p{font-size:15px}
- section{padding:24px 0}
-}
-</style>
+<title>小红书私信接待本</title>
+<style>%%STYLE%%</style>
 </head>
 <body>
 <main>
 <header>
-<div class="brand">
-<svg aria-hidden="true" width="26" height="26" viewBox="0 0 26 26" fill="none" stroke="#006857" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M4 3h18a1 1 0 0 1 1 1v14a1 1 0 0 1-1 1H11l-6 4v-4H4a1 1 0 0 1-1-1V4a1 1 0 0 1 1-1Z"/><path d="M8 9h10M8 13h6"/></svg>
-小红书私信接待</div>
-<time datetime="%%STAMP%%">备份日期　%%DATE%%</time>
+<div class="brand"><svg aria-hidden="true" width="26" height="26" viewBox="0 0 26 26" fill="none" stroke="#006857" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M4 3h18a1 1 0 0 1 1 1v14a1 1 0 0 1-1 1H11l-6 4v-4H4a1 1 0 0 1-1-1V4a1 1 0 0 1 1-1Z"/><path d="M8 9h10M8 13h6"/></svg>小红书私信接待本</div>
+<span class="mode">只在这台电脑上练习，不会发给客户</span>
 </header>
-<section aria-live="polite">
-<div class="status">
-<svg hidden id="tick" aria-hidden="true" width="18" height="18" viewBox="0 0 18 18"><circle cx="9" cy="9" r="9" fill="currentColor"/><path d="m5 9 2.6 2.6L13 6.2" stroke="white" stroke-width="1.8" fill="none"/></svg>
-<span id="status">还没检查到文件</span></div>
-<h1 id="headline">今天只要存好这份备份</h1>
-<p>这份文件留着以后换电脑用。现在还是原电脑负责回复客户。</p>
-<p id="lead">如果你在钉钉里看到这页，请先保存文件，再从电脑的文件夹里打开。只有看到“备份完整”才算检查通过。</p>
+<nav aria-label="接待本" hidden>
+<button data-page="home" aria-current="page">先看这里</button>
+<button data-page="time">安排代班</button>
+<button data-page="notes">补充资料</button>
+<button data-page="demo">试回一句</button>
+<button data-page="save">保存接待本</button>
+</nav>
+<div id="notice" role="status" hidden></div>
+<div id="issue" role="alert" hidden></div>
+<noscript>请把文件保存到电脑，右键点文件，选“打开方式”，再选 Microsoft Edge。</noscript>
+<section id="home">
+<h1 tabindex="-1">用这本子安排谁回私信、怎么回</h1>
+<p class="intro">你忙的时候，助手可以替你回小红书私信。你在这里写下几点需要帮忙、客户问什么该怎么答，还可以先试一次。</p>
+<div class="columns">
+<article>
+<h2>举个例子，你中午去吃饭</h2>
+<p class="sub">假设已经安排好 12:00 到 13:00 代班</p>
+<ol class="story">
+<li><b>12:00</b><div>你去吃饭，助手开始看新消息。</div></li>
+<li><b>12:10</b><div><span>客户问</span><p>美国仓能一件代发吗？</p>
+<div class="reply"><span>助手可以这样回</span><p>美国仓支持一件代发。您可以点下方的企业微信名片，和顾问接着聊。</p><small>已加企微的客户不会再收到名片。</small></div></div></li>
+<li><b>13:00</b><div>你回来接手。<br>在企微里问清客户要做什么、在哪个地区，再交给对应地区的销售。</div></li>
+</ol>
+</article>
+<aside>
+<h2>今天先做什么？</h2>
+<p>只想留个备份，存好这个文件就行。现在不用扫码，也不用安装软件。</p>
+<div class="menu">
+<button data-page="time"><strong>我想请助手代班</strong><small>选账号、哪天、几点开始和结束</small></button>
+<button data-page="notes"><strong>我想补一条新资料</strong><small>记下新需求，或教助手怎么回答</small></button>
+<button data-page="demo"><strong>我想看看它会怎么回</strong><small>假装自己是客户，问一句试试</small></button>
+</div>
+<p class="note">填完点“保存接待本”，把新文件交给负责接待电脑的同事。<strong>等同事说“已生效”，白天才能交给助手。</strong></p>
+</aside>
+</div>
+<div id="existing" hidden></div>
+<details><summary>这三个账号平时谁来回？</summary>
+<p>运去哪海外仓、运去哪（YQN）海外仓、运去哪。按原安排，每天傍晚 6 点到第二天早上 9 点由助手接待，其余时间由人接待。时间都按北京时间算。</p>
+<p>客户已经加过企业微信，又问新问题，继续回答，不再发名片。个人快递、个人转运、同行合作、找货盘、自发货和退件、移仓换标、其他仓退货都婉拒，不发名片。不要在私信里收发手机号或个人微信号。</p>
+</details>
 </section>
+<section id="time" hidden>
+<h1 tabindex="-1">白天，哪段时间请助手来帮忙？</h1>
+<p class="intro">夜班照旧，每晚 18:00 到次日 09:00。你只要填白天忙的那一段。一天忙两次，就分两次添加。</p>
+<div class="columns">
+<form id="shiftForm" novalidate>
+<h2 id="shiftTitle">加一段代班时间</h2>
+<label>1　选账号<select id="sAccount" class="scope"></select></label>
+<fieldset><legend>2　选哪一天</legend>
+<div class="choices"><label><input type="radio" name="repeat" value="once" checked>只用一天</label><label><input type="radio" name="repeat" value="week">每周重复</label></div>
+<input type="date" id="sDate" aria-label="代班日期" min="2000-01-01" max="2099-12-31">
+<div id="days" hidden><div class="choices" id="dayChecks"></div>
+<div class="actions"><button type="button" class="text" id="workdays">选周一到周五</button><button type="button" class="text" id="daily">选每天</button></div></div>
+</fieldset>
+<div class="row">
+<label>3　几点开始<input type="time" id="from" value="12:00" min="09:00" max="18:00"></label>
+<label>几点结束<input type="time" id="to" value="13:00" min="09:00" max="18:00"></label>
+</div>
+<p class="sub">按北京时间填写。可以点时间框，用键盘换数字。</p>
+<div class="example" id="handoff" aria-live="polite"></div>
+<p id="shiftError" role="alert" class="error"></p>
+<div class="actions"><button id="addShift">把这段记进本子</button><button type="button" class="text" id="cancelShift" hidden>取消修改</button></div>
+</form>
+<aside><h2>本子里的代班时间</h2>
+<div id="shifts"></div>
+<label>查看这一天的安排<input id="lookDate" type="date"></label>
+<div id="timelines"></div>
+<p class="sub">绿色部分由助手回，浅灰部分由人回。这里只显示安排，原电脑还没改。</p>
+<div class="actions"><button data-page="demo" class="secondary">试一试</button><button data-page="save" class="text">去保存</button></div>
+</aside></div>
+</section>
+<section id="notes" hidden>
+<h1 tabindex="-1">把新情况记下来，知道答案再教给助手</h1>
+<p class="intro">可以先记一件想做的事，也可以记客户常问的问题。请把客户姓名、电话、微信号删掉，只写大家都能用的内容。</p>
+<div class="columns">
+<form id="entryForm" novalidate>
+<h2 id="entryTitle">添一条资料</h2>
+<label>1　你想记什么？
+<select id="kind"><option value="draft">客户问了，我还要确认答案</option><option value="ready">答案已确认，我想试一试</option><option value="need">新需求，留给同事处理</option></select></label>
+<label>2　给哪个账号用？<select id="eAccount" class="scope"></select></label>
+<label><span id="questionLabel">3　客户怎么问的？</span><input id="question" maxlength="120" autocomplete="off"></label>
+<label id="replyField" hidden>4　发给客户的话，写一两句<textarea id="answer" rows="2" maxlength="120" autocomplete="off" placeholder="例如，美国仓支持一件代发。"></textarea></label>
+<label>给同事的备注，客户看不到（可不填）<input id="note" maxlength="120" autocomplete="off" placeholder="例如，先问仓库负责人。"></label>
+<label id="expiry" hidden>最后能用到哪天？长期可用就留空<input type="date" id="until" min="2000-01-01" max="2099-12-31"></label>
+<p class="note" id="kindHelp"></p>
+<p class="error" id="entryError" role="alert"></p>
+<div class="actions"><button id="addEntry">把这条记进本子</button><button type="button" class="text" id="cancelEntry" hidden>取消修改</button></div>
+</form>
+<aside>
+<h2>已经记下的资料</h2>
+<input type="search" id="find" aria-label="在资料里查找" placeholder="输入几个字找一找">
+<div id="entries"></div>
+<details><summary>看看怎么填</summary>
+<p>例如客户问“美国仓能一件代发吗？”</p>
+<p>确认过的答案可以写“美国仓支持一件代发。”助手会根据客户情况判断要不要发名片。答案里不用写加好友的话。</p>
+<p>如果客户问了新问题，先选“客户问了，我还要确认答案”。问清楚后，点这条资料下的“修改”，选“答案已确认，我想试一试”，填入答案再记进本子。</p>
+<button class="secondary" id="fillExample">把这个例子填到空白处</button></details>
+<div class="actions"><button class="secondary" data-page="demo">试回一句</button><button class="text" data-page="save">去保存</button></div>
+</aside></div>
+</section>
+<section id="demo" hidden>
+<h1 tabindex="-1">假装你是客户，看看谁来回</h1>
+<p class="intro">这里用的是本子里的安排和答案。随便试几次，客户都看不到。正式接待还会看前面的聊天记录和名片有没有发过。</p>
+<div class="columns">
+<form id="demoForm" novalidate>
+<label>客户发给哪个账号？<select id="dAccount" class="single"></select></label>
+<div class="row"><label>哪一天<input type="date" id="dDate"></label><label>几点发来的<input type="time" id="dTime" value="19:00"></label></div>
+<label>客户有没有加过企业微信？<select id="added"><option value="no">还没加，也没发过名片</option><option value="yes">已经加过了</option><option value="sent">已发过名片，还没加</option></select></label>
+<label>客户会问什么？<input id="dText" maxlength="120" value="美国仓能一件代发吗？" autocomplete="off"></label>
+<div class="actions examples"><button type="button" class="text" data-ask="美国仓能一件代发吗？">试代发</button><button type="button" class="text" data-ask="个人快递能寄吗？">试个人快递</button><button type="button" class="text" data-ask="我们想找你们合作">试同行合作</button></div>
+<button>看看怎么回</button></form>
+<aside id="demoResult" aria-live="polite"></aside>
+</div>
+</section>
+<section id="save" hidden>
+<h1 tabindex="-1">把改好的接待本存到电脑里</h1>
+<p class="intro">下次接着改，请打开最新那一份。新文件里有本子上的全部内容，旧文件不会跟着改。</p>
+<div class="columns">
+<article><h2>先核对一遍</h2>
+<div id="review"></div>
+<p class="error" role="alert" id="saveError"></p>
+<div class="actions"><button id="saveBook">保存一份新接待本</button></div>
+<p id="downloadName" role="status" class="note" hidden></p>
+</article>
+<aside><h2>点完保存，再做两件事</h2>
 <ol class="steps">
-<li><h2>把文件存到电脑里</h2>
-<p>用电脑打开钉钉，在聊天里找到这个文件。</p>
-<p class="filename">小红书私信接待备份-%%STAMP%%.html</p>
-<p>用鼠标右键点文件，找<strong>“另存为”</strong>。在左边选<strong>“文档”</strong>，点<strong>“保存”</strong>。如果只看到“下载”，点它也可以。</p></li>
-<li><h2>从电脑里再打开一次</h2>
-<p>点屏幕下方的黄色文件夹，左边选<strong>“文档”</strong>。刚才点了“下载”就先去<strong>“下载”</strong>里找。找到上面那个文件，双击打开（用鼠标左键快速点两下）。</p></li>
-<li><h2>看页面上方的检查结果</h2>
-<p>如果看到绿色的<strong>“备份完整”</strong>，就可以关掉页面了。请保留文件，下次换电脑时还要用。</p>
-<p>现在不用扫码、不用装软件，也不用登录小红书。打开文件不影响原电脑接待客户。</p>
-</li>
+<li>在浏览器按 <strong>Ctrl + J</strong>，找到刚下载的文件。点“在文件夹中显示”，双击打开。看刚才写的时间和答案还在不在。</li>
+<li>只做备份就到这里。想让助手按新安排接待，把<strong>最新那份文件</strong>私发给负责接待电脑的同事，说“请核对这份接待本，启用后告诉我”。</li>
 </ol>
-<details>
-<summary>找不到文件，或者打不开怎么办？</summary>
-<p><strong>找不到文件</strong><br>回到电脑钉钉，在那条文件消息旁找“打开所在文件夹”。文件名最后没显示 .html 也没关系，核对前面的名字和日期。</p>
-<p><strong>双击后看到一堆英文，或者一直显示“还没检查到文件”</strong><br>在文件夹里右键点文件，选“打开方式”，再选 Microsoft Edge。别在钉钉预览里操作。</p>
-<p><strong>显示“文件可能没下完整”</strong><br>从原来的聊天消息再下载一次，打开新下载的那份。原来的备份先留着。</p>
-<p><strong>电脑提示有风险，或还是打不开</strong><br>先停下来，不要关闭安全保护。把提示文字发给原来的发件人，别把文件转到群里。</p>
-</details>
-<details>
-<summary>这份文件是干什么用的？</summary>
-<p>里面存着三个小红书账号共用的自动回复程序，包括客户问报价时怎么回、什么时候发企业微信名片、每天怎么统计咨询人数。</p>
-<p>三个账号叫<strong>运去哪海外仓</strong>、<strong>运去哪（YQN）海外仓</strong>、<strong>运去哪</strong>。平时从北京时间每天傍晚 6 点到第二天早上 9 点自动回复。</p>
-<p>这里显示的是文件有没有损坏。要看哪个账号在线、客户有没有收到回复，交接时还要单独检查。</p>
-</details>
-<details>
-<summary>收到正式接班通知后，我要做什么？</summary>
-<ol>
-<li>告诉交接人文件存在哪个文件夹。对方会先把程序装好并测试，确认旧电脑已停止接待要切换的账号。</li>
-<li>一次只换一个号。等对方说清楚要登录哪个号，再用手机上的小红书扫码。核对账号全名，名字不对就别点确认。</li>
-<li>等交接人确认新电脑能收到私信，再换下一个号。晚班有客户咨询时，还要确认客户收到了回复和该发的名片。</li>
+<p class="note">收到确认前，白天的新消息还要自己回。只记的需求和没确认的答案会留在文件里，交接人能看见，客户看不到。</p>
+</aside></div>
+</section>
+<details id="help">
+<summary>第一次在 Windows 电脑上打开，怎么存好这份文件？</summary>
+<ol class="steps">
+<li>在钉钉里找到 <strong>小红书私信接待备份-%%STAMP%%.html</strong>。先保存到电脑。右键点文件，选“另存为”，在左边点“文档”，再点“保存”。只有下载按钮就点下载。</li>
+<li>双击保存好的文件。电脑问用什么打开，就选 Microsoft Edge。找不到文件时，在“下载”文件夹里找“小红书私信”。</li>
+<li>看下方有没有“备份完整”。它只表示程序备份能打开。打开这页不影响原电脑，也不代表已经换好电脑。</li>
 </ol>
-<p>不要拿客户的聊天窗口试发消息。接班后，遇到已经加了企微的客户，先在企微问清楚需求和所在地区，再交给对应地区的销售。</p>
+<div class="status"><span id="tick" hidden>✓ </span><strong id="status">还没检查到文件</strong></div>
+<h3 id="headline">如果只看到预览，请保存到电脑再打开</h3>
+<p id="lead">从电脑的文件夹打开，再看检查结果。</p>
+</details>
+<details><summary>收到正式接班通知后，我要做什么？</summary>
+<ol class="steps">
+<li>告诉交接人最新文件存在哪里。等对方在 Windows 上装好、测试好，确认原电脑停下要切换的那个账号。</li>
+<li>一次只换一个号。听清楚是哪个账号，再用手机上的小红书扫码。名字不对就别点确认。</li>
+<li>等对方确认新电脑能读到私信，再换下一个号。有真实客户来时，还要确认客户收到了回复和该发的名片。</li>
+</ol>
 </details>
 <details>
 <summary class="tech">给安装人员用，平时不用点</summary>
@@ -111,8 +170,9 @@ footer{padding-top:18px}
 <p class="hint">内含公司账号和名片标识，请勿公开分享或运行脚本。原程序在 Mac 上运行，Windows 接班前还需适配和验证。</p>
 <p id="download-note" role="status" hidden></p>
 </details>
-<footer><span>请勿转发到群里 · 不含密码和客户聊天记录</span><span>仅供内部交接</span></footer>
+<footer><span>仅限内部交接 · 请勿转发到群里</span><time datetime="%%STAMP%%">程序备份　%%DATE%%</time></footer>
 </main>
+<script type="application/json" id="settings">{"version":1,"shifts":[],"entries":[]}</script>
 <script type="application/octet-stream" id="source">%%DATA%%</script>
 <script>
 (async function(){
@@ -122,6 +182,7 @@ footer{padding-top:18px}
     byId('status').textContent=status;
     byId('headline').textContent=title;
     byId('lead').textContent=lead;
+    if(state!=='ok'&&byId('help'))byId('help').open=true;
     byId('tick').toggleAttribute('hidden',state!=='ok');
   };
   if(!window.crypto || !window.crypto.subtle) {
@@ -147,10 +208,16 @@ footer{padding-top:18px}
       byId('download-note').textContent='请在下载列表查看 ZIP。仅供接班人使用。';
     });
     button.disabled=false;
-    report('ok','备份完整','今天只要存好这份备份','如果你从电脑文件夹里打开了这页，已经做好了。关掉页面，保留文件就行。');
+    report('ok','备份完整','程序备份检查通过','如果你从电脑文件夹打开这页，只想保留原件，关掉就行。改过内容请先保存新接待本。');
   }catch{
     report('failed','文件可能没下完整','请回到钉钉，再下载一次','从原来的聊天消息重新下载，打开新文件。再看到这行提示，就告诉交接人。别删以前的备份。');
   }
+})();
+</script>
+<script id="book">
+(function(){
+'use strict';
+%%EDITOR%%
 })();
 </script>
 </body>

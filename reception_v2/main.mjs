@@ -10,6 +10,8 @@ import { createSender } from './sender.mjs';
 import { createOrchestrator } from './orchestrator.mjs';
 import { composeReply, validateFacts } from './responder.mjs';
 import { readReliefStart } from './relief-shift.mjs';
+import { scheduleFor, answerFor } from './operator-plan.mjs';
+import { readApproved } from './operator-import.mjs';
 import { createReplySchedule } from './reply-schedule.mjs';
 import { readSidebar } from './sidebar.mjs';
 import { readConversation } from './scope.mjs';
@@ -48,11 +50,16 @@ async function stopNotifier() {
 }
 
 const account=loadAccountConfig({cwd:process.cwd(),env:process.env});
-const replySchedule=createReplySchedule({overrideDates:['2026-11-02'],extraStartMs:readReliefStart(account)});
+const defaultSchedule=createReplySchedule({overrideDates:['2026-11-02'],extraStartMs:readReliefStart(account)});
 const runtime=account.runtimeDir,ACCOUNT_ID=account.accountId,ACCOUNT_NAME=account.accountName;
 const args=process.argv.slice(2),command=args[0]||'status';
 if (['run', 'login', 'stop'].includes(command)) assertAccountIsolation(account);
 function valueAfter(flag,fallback=null){const index=args.indexOf(flag);return index>=0&&args[index+1]?args[index+1]:fallback;}
+// A downloaded book is inert. Only an explicitly selected, reviewed plan can be used.
+const plan=command==='run'&&args.includes('--reviewed-plan')
+  ? readApproved(valueAfter('--reviewed-plan'),valueAfter('--plan-hash')) : null;
+const replySchedule=scheduleFor(defaultSchedule,plan,ACCOUNT_NAME);
+const respond=plan?input=>answerFor(composeReply,input,plan,ACCOUNT_NAME):composeReply;
 function facts(){const file=account.businessFactsPath;const value=JSON.parse(fs.readFileSync(file,'utf8'));return validateFacts({...value,account_name:ACCOUNT_NAME});}
 function safeRuntimeStatus(status){const sweep=status?.last_sweep;const {last_sweep,...base}=status||{};return{...base,last_sweep:sweep?{processed:sweep.processed??null,successfulRead:sweep.successfulRead===true,
   failed:(sweep.failed||[]).map(item=>({uid:item.uid||null,error:String(item.error||'').slice(0,120)})),
@@ -112,7 +119,7 @@ if(command==='login'){
       });
       const sender = buildSender(account.card, () => browser);
       const personalSender = account.personalCard ? buildSender(account.personalCard, () => personalBrowser) : null;
-      deps.orchestrator=createOrchestrator({...deps,store,sender,personalSender,personalCard:account.personalCard,deferReceipts:true,facts:approvedFacts,accountId:ACCOUNT_ID,card:account.card,replySchedule,composeReply,
+      deps.orchestrator=createOrchestrator({...deps,store,sender,personalSender,personalCard:account.personalCard,deferReceipts:true,facts:approvedFacts,accountId:ACCOUNT_ID,card:account.card,replySchedule,composeReply:respond,
         selectConversation:async uid=>{await browser.selectConversation({accountId:ACCOUNT_ID,conversationId:uid});return readConversation(browser.page,{accountId:ACCOUNT_ID,accountName:ACCOUNT_NAME},uid);},
         readActiveCustomerOpenings:async uid=>readConversation(browser.page,{accountId:ACCOUNT_ID,accountName:ACCOUNT_NAME},uid,{observationOnly:true}),
         readContacts:async scope=>readContacts(browser.page,scope),revealMaskedContacts:async scope=>revealMaskedContacts(browser.page,scope),notifier,now:Date.now});
