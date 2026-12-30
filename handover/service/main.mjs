@@ -48,7 +48,9 @@ function launch(spec,receive,done){
 input.on('line',line=>{
   let cmd;
   try{
-    cmd=JSON.parse(line);
+    // Windows may prepend a UTF-8 byte-order mark to the first redirected write.
+    cmd=JSON.parse(line.replace(/^\uFEFF/,''));
+
     if(!desk){
       if(cmd.op!=='hello'||!path.isAbsolute(process.argv[2]))throw Error('bad_start');
       const home=process.argv[2];
@@ -65,6 +67,7 @@ input.on('line',line=>{
     }
     desk.dispatch(cmd);
   }catch(e){
+    if(!desk)console.error('startup',e.name,e.code||'failed');
     notify({type:'error',code:!desk?'unavailable':cmd?.op==='unlock'?'invalidFile':
       ['name','busy','locked','unsaved','scan_first'].includes(e.message)?e.message:'invalid'});
   }

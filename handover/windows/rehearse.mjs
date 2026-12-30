@@ -32,7 +32,7 @@ try {
   const run = (script, input='') => execFileSync(process.execPath, [file('handover/service/'+script), home], {
     cwd:engine, windowsHide:true, encoding:'utf8', timeout:15000, input
   });
-  const status = JSON.parse(run('main.mjs', JSON.stringify({op:'hello', binding:token})+'\n'));
+  const status = JSON.parse(run('main.mjs', '\uFEFF'+JSON.stringify({op:'hello', binding:token})+'\n'));
   assert.equal(status.type, 'status');
   assert.equal(status.locked, true);
   assert.deepEqual(status.slots, []);

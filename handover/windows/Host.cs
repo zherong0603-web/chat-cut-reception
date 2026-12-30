@@ -10,10 +10,10 @@ using Microsoft.Win32;
 // The process tree belongs to this window. A crash cannot leave a sender
 // behind when the operator reopens the app or an automatic restart begins.
 public sealed class Host : IDisposable {
-    [DllImport("kernel32.dll",CharSet=CharSet.Unicode)] static extern IntPtr CreateJobObject(IntPtr a,string name);
-    [DllImport("kernel32.dll")] static extern bool SetInformationJobObject(IntPtr job,int type,IntPtr data,uint size);
-    [DllImport("kernel32.dll")] static extern bool AssignProcessToJobObject(IntPtr job,IntPtr process);
-    [DllImport("kernel32.dll")] static extern bool CloseHandle(IntPtr h);
+    [DllImport("kernel32.dll",CharSet=CharSet.Unicode,SetLastError=true)] static extern IntPtr CreateJobObject(IntPtr a,string name);
+    [DllImport("kernel32.dll",SetLastError=true)] static extern bool SetInformationJobObject(IntPtr job,int type,IntPtr data,uint size);
+    [DllImport("kernel32.dll",SetLastError=true)] static extern bool AssignProcessToJobObject(IntPtr job,IntPtr process);
+    [DllImport("kernel32.dll",SetLastError=true)] static extern bool CloseHandle(IntPtr h);
     readonly string root,home;
     readonly Form form;
     readonly Action<string> post;
@@ -56,7 +56,7 @@ public sealed class Host : IDisposable {
     bool registered;
     int failures;
     void Receive(string text){
-        if(text==Unavailable){Lost();return;}
+        if(text==Unavailable){Console.Error.WriteLine("startup rejected");Lost();return;}
         if(text.StartsWith("{\"type\":\"status\",",StringComparison.Ordinal)){
             failures=0;
             bool active=text.Contains("\"on\":true");
@@ -73,19 +73,25 @@ public sealed class Host : IDisposable {
         }
         post(text);
     }
+    void CheckJob(bool ok,string stage){
+        if(ok)return;
+        int code=Marshal.GetLastWin32Error();
+        Console.Error.WriteLine(stage+" failed: "+code);
+        throw new IOException();
+    }
     public void Start(){
         if(closed)return;
         if(child!=null){Command("{\"op\":\"list\"}");return;}
         try {
             var tree=CreateJobObject(IntPtr.Zero,null);
-            if(tree==IntPtr.Zero)throw new IOException();
+            CheckJob(tree!=IntPtr.Zero,"create job");
             job=tree;
             var info=Marshal.AllocHGlobal(144);
             try{
                 Marshal.Copy(new byte[144],0,info,144);
                 // JOBOBJECT_EXTENDED_LIMIT_INFORMATION on win-x64
                 Marshal.WriteInt32(info,16,0x2000);
-                if(!SetInformationJobObject(tree,9,info,144))throw new IOException();
+                CheckJob(SetInformationJobObject(tree,9,info,144),"set job");
             }finally{Marshal.FreeHGlobal(info);}
             var engine=Path.Combine(root,"Engine");
             var file=Path.Combine(engine,"node.exe");
@@ -97,22 +103,25 @@ public sealed class Host : IDisposable {
                 cfg.EnvironmentVariables.Remove(varName);
             var p=Process.Start(cfg);
             child=p;
-            if(!AssignProcessToJobObject(tree,p.Handle))throw new IOException();
+            CheckJob(AssignProcessToJobObject(tree,p.Handle),"assign job");
             p.OutputDataReceived+=(s,e)=>{
                 if(closed||form.IsDisposed)return;
                 try{form.BeginInvoke(new Action(()=>{
                     if(child!=p||closed)return;
-                    if(e.Data==null){Lost();return;}
+                    if(e.Data==null){Console.Error.WriteLine("service closed");Lost();return;}
                     Receive(e.Data);
                 }));}catch(InvalidOperationException){}
             };
-            p.ErrorDataReceived+=(s,e)=>{};
+            p.ErrorDataReceived+=(s,e)=>{
+                if(e.Data!=null&&System.Text.RegularExpressions.Regex.IsMatch(e.Data,@"^startup [a-zA-Z]+ [A-Za-z_]+$"))
+                    Console.Error.WriteLine(e.Data);
+            };
             p.BeginErrorReadLine();p.BeginOutputReadLine();
             var id=Registry.GetValue(@"HKEY_LOCAL_MACHINE\SOFTWARE\Microsoft\Cryptography","MachineGuid",null) as string;
             Guid guid;
-            if(!Guid.TryParse(id,out guid))throw new IOException();
+            if(!Guid.TryParse(id,out guid))throw new InvalidDataException();
             Command("{\"op\":\"hello\",\"binding\":\""+guid.ToString("N")+"-"+WindowsIdentity.GetCurrent().User.Value+"\"}");
-        } catch {Lost();}
+        } catch(Exception ex) {Console.Error.WriteLine("start "+ex.GetType().Name);Lost();}
     }
     public void Command(string value){
         if(closed||child==null){post(Unavailable);return;}
@@ -120,7 +129,7 @@ public sealed class Host : IDisposable {
             byte[] bytes=Encoding.UTF8.GetBytes(value+"\n");
             var input=child.StandardInput.BaseStream;
             input.Write(bytes,0,bytes.Length);input.Flush();
-        }catch{Lost();}
+        }catch(Exception ex){Console.Error.WriteLine("send "+ex.GetType().Name);Lost();}
     }
     public void Import(){
         using(var dialog=new OpenFileDialog {Title="选择交接人发来的文件",Filter="交接文件|*.yqn",CheckFileExists=true}){
