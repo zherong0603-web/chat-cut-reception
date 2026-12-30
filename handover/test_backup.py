@@ -21,7 +21,14 @@ class BackupTest(unittest.TestCase):
             subprocess.run(task, check=True, cwd=folder)
             self.assertEqual([path], list(Path(folder).iterdir()))
             html = path.read_text(encoding='utf-8')
-            self.assertIn('先保存', html)
+            for phrase in ('先保存', '另存为', '文档', '双击', '备份完整', '找不到文件', '不用扫码', '不影响原电脑', '打开方式', '接班通知'):
+                self.assertIn(phrase, html)
+            self.assertIn('小红书私信接待备份-' + re.search(r'<time datetime="([0-9-]+)"', html)[1], html)
+            front = html.split('<details', 1)[0]
+            self.assertNotIn('源码', front)
+            self.assertNotIn('ZIP', front)
+            self.assertNotIn('GitHub', front)
+            self.assertLess(html.index('找不到文件'), html.index('id="export"'))
             self.assertIn('请勿公开分享', html)
             self.assertIn("connect-src 'none'", html)
             self.assertIn('id="export" type="button" disabled', html)

@@ -10,22 +10,30 @@
 :root{--accent:#006857;--ink:#192728;--secondary:#516465;--line:#dce5e3}
 body{margin:0;background:#fff;color:var(--ink);font:16px/1.72 "Microsoft YaHei UI","PingFang SC",system-ui,sans-serif}
 main{width:min(680px,calc(100% - 44px));margin:clamp(24px,6vh,68px) auto}
-header,.row,footer,.status,summary{display:flex;align-items:center;justify-content:space-between;gap:12px}
+header,footer,.status,summary{display:flex;align-items:center;justify-content:space-between;gap:12px}
 header{font-weight:650;padding-bottom:18px;border-bottom:2px solid var(--ink)}
 .brand{display:flex;align-items:center;gap:10px}
 svg{display:block;flex:none}
 time,footer,.hint{font-size:13px;color:var(--secondary);font-weight:400;font-variant-numeric:tabular-nums}
 section{padding:32px 0}
-.status{justify-content:flex-start;color:var(--accent);font-size:14px;font-weight:650;gap:8px}
+.status{justify-content:flex-start;color:var(--secondary);font-size:17px;font-weight:650;gap:8px}
+[data-state=ok] .status{color:var(--accent)}
 [data-state=failed] .status{color:#a03321}
 h1{margin:10px 0 8px;font-size:clamp(24px,4.5vw,32px);line-height:1.4;letter-spacing:-.02em}
 p{margin:0;color:var(--secondary)}
-h2{font-size:14px;font-weight:500;color:var(--secondary);margin:0}
-.row{justify-content:flex-start;padding:14px 0;border-top:1px solid var(--line);gap:24px}
-.row h2{min-width:70px}
-.row>div{font-size:15px;font-weight:550}
-.accounts{display:flex;flex-wrap:wrap;column-gap:18px;row-gap:2px}
-details{border-block:1px solid var(--line)}
+h2{font-size:19px;line-height:1.55;margin:0 0 6px}
+strong{font-weight:650;color:var(--ink)}
+.steps{counter-reset:step;list-style:none;margin:0 0 12px;padding:0}
+.steps li{position:relative;padding:19px 0 19px 43px;border-top:1px solid var(--line);counter-increment:step}
+.steps li:before{position:absolute;left:0;top:20px;content:counter(step);color:var(--accent);border:1px solid currentColor;border-radius:50%;text-align:center;font:600 15px/26px system-ui;width:26px;height:26px}
+.steps p+p{margin-top:6px}
+.filename{font-size:15px;overflow-wrap:anywhere;color:var(--ink);font-weight:600}
+details{border-top:1px solid var(--line)}
+details:last-of-type{border-bottom:1px solid var(--line)}
+details ol{padding-left:1.4em}
+details li{padding:3px 0}
+details p:last-child{margin-bottom:18px}
+.tech{font-size:14px;color:var(--secondary)}
 summary{padding:18px 0;cursor:pointer;font-weight:650;color:var(--accent);list-style:none}
 summary::-webkit-details-marker{display:none}
 summary:after{content:"+";font-size:22px;line-height:1}
@@ -39,8 +47,9 @@ button:hover:enabled{background:#005245}
 footer{padding-top:18px}
 [hidden]{display:none!important}
 @media(max-width:540px){
- header,footer,.row{align-items:flex-start;flex-direction:column;gap:5px}
- .accounts{flex-direction:column}
+ header,footer{align-items:flex-start;flex-direction:column;gap:5px}
+ .steps li{padding-left:38px}
+ .steps p{font-size:15px}
  section{padding:24px 0}
 }
 </style>
@@ -56,22 +65,53 @@ footer{padding-top:18px}
 <section aria-live="polite">
 <div class="status">
 <svg hidden id="tick" aria-hidden="true" width="18" height="18" viewBox="0 0 18 18"><circle cx="9" cy="9" r="9" fill="currentColor"/><path d="m5 9 2.6 2.6L13 6.2" stroke="white" stroke-width="1.8" fill="none"/></svg>
-<span id="status">尚未检查备份</span></div>
-<h1 id="headline">请先保存文件，再双击打开</h1>
-<p id="lead">聊天窗口可能只显示预览。请用电脑打开保存好的原文件。</p>
+<span id="status">还没检查到文件</span></div>
+<h1 id="headline">今天只要存好这份备份</h1>
+<p>这份文件留着以后换电脑用。现在还是原电脑负责回复客户。</p>
+<p id="lead">如果你在钉钉里看到这页，请先保存文件，再从电脑的文件夹里打开。只有看到“备份完整”才算检查通过。</p>
 </section>
-<div class="row"><h2>接待账号</h2><div class="accounts"><span>运去哪海外仓</span><span>运去哪（YQN）海外仓</span><span>运去哪</span></div></div>
-<div class="row"><h2>接待时间</h2><div>每天 18:00 至次日 09:00（北京时间）</div></div>
-<div class="row"><h2>备份内容</h2><div>接待源码、回复话术、企微发卡规则和日报程序</div></div>
+<ol class="steps">
+<li><h2>把文件存到电脑里</h2>
+<p>用电脑打开钉钉，在聊天里找到这个文件。</p>
+<p class="filename">小红书私信接待备份-%%STAMP%%.html</p>
+<p>用鼠标右键点文件，找<strong>“另存为”</strong>。在左边选<strong>“文档”</strong>，点<strong>“保存”</strong>。如果只看到“下载”，点它也可以。</p></li>
+<li><h2>从电脑里再打开一次</h2>
+<p>点屏幕下方的黄色文件夹，左边选<strong>“文档”</strong>。刚才点了“下载”就先去<strong>“下载”</strong>里找。找到上面那个文件，双击打开（用鼠标左键快速点两下）。</p></li>
+<li><h2>看页面上方的检查结果</h2>
+<p>如果看到绿色的<strong>“备份完整”</strong>，就可以关掉页面了。请保留文件，下次换电脑时还要用。</p>
+<p>现在不用扫码、不用装软件，也不用登录小红书。打开文件不影响原电脑接待客户。</p>
+</li>
+</ol>
 <details>
-<summary>换电脑接班时再看</summary>
-<p>先约好白天交接。负责人会先检查 Windows 电脑，再逐个账号停用旧机接待。收到通知后，你只需按提示扫码。</p>
-<p>交接时先核实账号和企微名片，再连续两次读取私信。晚班有新咨询后，分别确认文字和名片是否送达。</p>
+<summary>找不到文件，或者打不开怎么办？</summary>
+<p><strong>找不到文件</strong><br>回到电脑钉钉，在那条文件消息旁找“打开所在文件夹”。文件名最后没显示 .html 也没关系，核对前面的名字和日期。</p>
+<p><strong>双击后看到一堆英文，或者一直显示“还没检查到文件”</strong><br>在文件夹里右键点文件，选“打开方式”，再选 Microsoft Edge。别在钉钉预览里操作。</p>
+<p><strong>显示“文件可能没下完整”</strong><br>从原来的聊天消息再下载一次，打开新下载的那份。原来的备份先留着。</p>
+<p><strong>电脑提示有风险，或还是打不开</strong><br>先停下来，不要关闭安全保护。把提示文字发给原来的发件人，别把文件转到群里。</p>
+</details>
+<details>
+<summary>这份文件是干什么用的？</summary>
+<p>里面存着三个小红书账号共用的自动回复程序，包括客户问报价时怎么回、什么时候发企业微信名片、每天怎么统计咨询人数。</p>
+<p>三个账号叫<strong>运去哪海外仓</strong>、<strong>运去哪（YQN）海外仓</strong>、<strong>运去哪</strong>。平时从北京时间每天傍晚 6 点到第二天早上 9 点自动回复。</p>
+<p>这里显示的是文件有没有损坏。要看哪个账号在线、客户有没有收到回复，交接时还要单独检查。</p>
+</details>
+<details>
+<summary>收到正式接班通知后，我要做什么？</summary>
+<ol>
+<li>告诉交接人文件存在哪个文件夹。对方会先把程序装好并测试，确认旧电脑已停止接待要切换的账号。</li>
+<li>一次只换一个号。等对方说清楚要登录哪个号，再用手机上的小红书扫码。核对账号全名，名字不对就别点确认。</li>
+<li>等交接人确认新电脑能收到私信，再换下一个号。晚班有客户咨询时，还要确认客户收到了回复和该发的名片。</li>
+</ol>
+<p>不要拿客户的聊天窗口试发消息。接班后，遇到已经加了企微的客户，先在企微问清楚需求和所在地区，再交给对应地区的销售。</p>
+</details>
+<details>
+<summary class="tech">给安装人员用，平时不用点</summary>
+<p>这是原电脑上程序的备份。要在 Windows 上自动接待，还要适配后台运行、登录与提醒，核对账号和名片。具体步骤在压缩包的 handover 文件夹里，文件名是 RESTORE.md。</p>
 <button id="export" type="button" disabled><svg aria-hidden="true" width="17" height="17" viewBox="0 0 18 18" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round"><path d="M9 2v9M5 7l4 4 4-4M2 12v4h14v-4"/></svg>另存接待源码（ZIP）</button>
 <p class="hint">内含公司账号和名片标识，请勿公开分享或运行脚本。原程序在 Mac 上运行，Windows 接班前还需适配和验证。</p>
 <p id="download-note" role="status" hidden></p>
 </details>
-<footer><span>仅供接班人保管 · 不含密码和客户记录</span><span>版本 %%VERSION%%</span></footer>
+<footer><span>请勿转发到群里 · 不含密码和客户聊天记录</span><span>仅供内部交接</span></footer>
 </main>
 <script type="application/octet-stream" id="source">%%DATA%%</script>
 <script>
@@ -85,7 +125,7 @@ footer{padding-top:18px}
     byId('tick').toggleAttribute('hidden',state!=='ok');
   };
   if(!window.crypto || !window.crypto.subtle) {
-    report('unavailable','还没检查文件','请用电脑打开原文件','请把文件保存到电脑，再用 Edge 或 Chrome 打开。无需扫码。');
+    report('unavailable','还没检查到文件','请换一种打开方式','在电脑文件夹里右键点文件，选“打开方式”，再选 Microsoft Edge。仍然看不到结果就告诉交接人。');
     return;
   }
   try{
@@ -107,9 +147,9 @@ footer{padding-top:18px}
       byId('download-note').textContent='请在下载列表查看 ZIP。仅供接班人使用。';
     });
     button.disabled=false;
-    report('ok','备份完整','保存好这个文件就行','现在可以关掉页面。无需安装或扫码，打开备份不会切换账号，也不会回复客户。');
+    report('ok','备份完整','今天只要存好这份备份','如果你从电脑文件夹里打开了这页，已经做好了。关掉页面，保留文件就行。');
   }catch{
-    report('failed','备份未通过检查','请重新接收原文件','这份文件里的程序可能不完整。请保留原备份，联系发件人重新发一份。');
+    report('failed','文件可能没下完整','请回到钉钉，再下载一次','从原来的聊天消息重新下载，打开新文件。再看到这行提示，就告诉交接人。别删以前的备份。');
   }
 })();
 </script>

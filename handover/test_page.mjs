@@ -29,6 +29,9 @@ async function openPage(data, webCrypto) {
   assert.equal(count,0);
   assert.equal(blob,undefined);
   if (document.body.dataset.state==='ok') {
+    assert.equal(nodes.status.textContent,'备份完整');
+    assert.match(nodes.lead.textContent,/文件夹/);
+    assert.match(nodes.lead.textContent,/关掉/);
     assert.equal(nodes.export.disabled,false);
     onClick();
     assert.equal(count,1);
@@ -36,6 +39,8 @@ async function openPage(data, webCrypto) {
     assert.deepEqual(Buffer.from(await blob.arrayBuffer()), Buffer.from(source,'base64'));
   } else {
     assert.ok(nodes.export.disabled && !onClick);
+    assert.doesNotMatch(nodes.status.textContent,/备份完整/);
+    assert.match(nodes.lead.textContent, webCrypto ? /重新下载/ : /Edge/);
   }
   return document.body.dataset.state;
 }
