@@ -9,7 +9,6 @@ from pathlib import Path
 import re
 import subprocess
 import sys
-import tempfile
 import zipfile
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -104,15 +103,17 @@ def main():
         raise SystemExit('用法  python3 handover/build.py 输出文件.html')
     destination = Path(sys.argv[1])
     html = build()
-    if destination.exists():
-        raise SystemExit('请保留原备份，改用一个新文件名。')
-    with tempfile.NamedTemporaryFile(dir=destination.parent,delete=False) as temp:
-        pending = Path(temp.name)
-        temp.write(html)
+    # Removable disks and some shared folders do not implement hard links.
     try:
-        os.link(pending,destination)
-    finally:
-        pending.unlink(missing_ok=True)
+        fd = os.open(destination, os.O_CREAT | os.O_EXCL | os.O_WRONLY | getattr(os, 'O_BINARY', 0), 0o600)
+    except FileExistsError:
+        raise SystemExit('请保留原备份，改用一个新文件名。')
+    with os.fdopen(fd, 'wb') as output:
+        output.write(html)
+        output.flush()
+        os.fsync(output.fileno())
+    if destination.read_bytes() != html:
+        raise OSError('未能完整保存，不能用于交接。')
     print('backup-sha256', digest(html))
 
 
